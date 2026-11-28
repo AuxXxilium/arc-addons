@@ -81,12 +81,22 @@ net_mac() {
   echo "${1%%=*}" | cut -d. -f2 | sed 's/://g; s/.*/\L&/'
 }
 
-# The physical interface whose original MAC is ${1}. Bonds and bridges carry
+# The physical interface whose own MAC is ${1}. Bonds and bridges carry
 # their member's MAC too, so only interfaces with a device behind them count.
+# Every ethN, not "synonet --show": that lists the interfaces that hold an
+# address, which with Open vSwitch (Virtual Machine Manager) or a bond is
+# ovs_ethN or bondN and never the NIC itself, so no entry ever matched. Its
+# permanent MAC, as the loader saw it: a bond slave's current one is the
+# bond's.
 net_eth() {
-  /usr/syno/sbin/synonet --show 2>/dev/null | grep "interface: " | awk '{print $NF}' | while read -r ETH; do
-    [ -e "/sys/class/net/${ETH}/device" ] || continue
-    MACX="$(/usr/syno/sbin/synonet --get_mac_addr "${ETH}" original 2>/dev/null | awk -F'Mac is: ' '{print $2}' | sed 's/://g; s/.*/\L&/')"
+  local F ETH MACX
+  for F in /sys/class/net/eth*; do
+    [ -e "${F}/device" ] || continue
+    ETH="$(basename "${F}")"
+    MACX="$(ethtool -P "${ETH}" 2>/dev/null | awk '{print $NF}' | sed 's/://g; s/.*/\L&/')"
+    case "${MACX}" in
+      "" | 000000000000) MACX="$(sed 's/://g; s/.*/\L&/' "${F}/address" 2>/dev/null)" ;;
+    esac
     if [ "${1}" = "${MACX}" ]; then
       echo "${ETH}"
       break
