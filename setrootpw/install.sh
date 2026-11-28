@@ -32,6 +32,25 @@ drop_old_task() {
   echo "DELETE FROM task WHERE task_name LIKE 'SetRootPw';" | /tmpRoot/usr/bin/sqlite3 "${DB}" 2>/dev/null || true
 }
 
+# The checksum of stdin for the marker. DSM's ramdisk, where "late" runs,
+# has no sha256sum: DSM's own is used, from /tmpRoot with its libraries
+# (it needs libcrypto), and cksum where that cannot run. Empty if none
+# works, and then there is no marker.
+hash_sum() {
+  local IN S
+  IN="$(cat)"
+  if command -v sha256sum >/dev/null 2>&1; then
+    S="$(printf '%s' "${IN}" | sha256sum 2>/dev/null | cut -d' ' -f1)"
+  fi
+  if [ -z "${S}" ] && [ -x /tmpRoot/usr/bin/sha256sum ]; then
+    S="$(printf '%s' "${IN}" | LD_LIBRARY_PATH=/tmpRoot/usr/lib:/tmpRoot/lib /tmpRoot/usr/bin/sha256sum 2>/dev/null | cut -d' ' -f1)"
+  fi
+  if [ -z "${S}" ] && command -v cksum >/dev/null 2>&1; then
+    S="cksum:$(printf '%s' "${IN}" | cksum 2>/dev/null | tr ' ' ':')"
+  fi
+  printf '%s' "${S}"
+}
+
 legacy_task() {
   if [ ! -f /tmpRoot/usr/syno/etc/esynoscheduler/esynoscheduler.db ]; then
     mkdir -p /tmpRoot/usr/syno/etc/esynoscheduler
@@ -91,8 +110,8 @@ if [ "${1}" = "late" ]; then
     exit 0
   fi
 
-  SUM="$(printf '%s' "${HASH}" | sha256sum | cut -d' ' -f1)"
-  if [ -f "${MARK}" ] && [ "$(cat "${MARK}" 2>/dev/null)" = "${SUM}" ]; then
+  SUM="$(printf '%s' "${HASH}" | hash_sum)"
+  if [ -n "${SUM}" ] && [ -f "${MARK}" ] && [ "$(cat "${MARK}" 2>/dev/null)" = "${SUM}" ]; then
     echo "setrootpw: the loader's password was set before; left as it is"
     exit 0
   fi
@@ -112,8 +131,14 @@ if [ "${1}" = "late" ]; then
     chmod --reference="${SHADOW}" "${TMP}" 2>/dev/null || chmod 600 "${TMP}"
     chown --reference="${SHADOW}" "${TMP}" 2>/dev/null || true
     mv -f "${TMP}" "${SHADOW}"
-    printf '%s\n' "${SUM}" >"${MARK}"
-    chmod 600 "${MARK}"
+    # No checksum, no marker: the next boot writes the password again
+    # rather than taking an empty marker for this one.
+    if [ -n "${SUM}" ]; then
+      printf '%s\n' "${SUM}" >"${MARK}"
+      chmod 600 "${MARK}"
+    else
+      rm -f "${MARK}"
+    fi
     echo "setrootpw: root's password set from the loader"
   else
     rm -f "${TMP}"
