@@ -8,6 +8,336 @@
 
 PLATFORM="$(/bin/get_key_value /etc.defaults/synoinfo.conf unique | cut -d"_" -f2)"
 
+# PAS7700 (support_dual_pool="yes") keeps everything on NVMe namespaces, five
+# per drive (libsynostoragecore PlanNSLayout): n1 meta 2 GiB (shared by both
+# controllers), n2 system of controller A 8 GiB, n3 system of B 8 GiB, n4 data
+# of A and n5 data of B, (capacity - 18 GiB) / 2 each, whole GiB. DSM drives
+# them with the nvme tool (libsynonvme), and a real PAS has dual-port drives:
+# - It sizes a drive from "id-ctrl"'s tnvmcap, which a drive may leave 0 (QEMU
+#   does): the layout planned from it then matches nothing and Storage Manager
+#   shows 0 bytes. A 0 tnvmcap becomes the sum of all allocated namespaces, a
+#   0 nvmcap (id-ns) the namespace's size.
+# - It tells namespaces apart by nguid, else eui64. Where both are 0 (QEMU's
+#   default) every namespace was the same one to it; such a namespace gets a
+#   stable nguid made of its nsid and the drive's serial.
+# - Pools and the meta namespace are attached to "the remote controller" too
+#   (list-ctrl must show two). A drive with one controller gets a phantom one
+#   (local cntlid + 1): attaching to it does nothing, a namespace attached to
+#   no local controller counts as its (n3/n5 of a dual-port drive).
+# - It makes the layout itself (create-ns, the drive needs namespace
+#   management), n1 shared (NMIC 1). A drive with one controller (CMIC bit 1
+#   clear) may refuse a shared namespace: it gets a private one, shared with
+#   nobody either way.
+# - The meta namespace is guarded with NVMe reservations and a host identifier
+#   (feature 0x81). A drive without them (ONCS bit 5 clear) gets them kept per
+#   boot in /tmp, with this host as the only one.
+# Everything else is the real binary's answer, unchanged.
+# The real binary goes to /usr/syno/bin: DSM's AppArmor profiles (e.g.
+# synostgdisk's) may execute /usr/sbin/nvme and /usr/syno/bin/*, but not
+# /usr/sbin/nvme.real. The wrapper uses shell builtins only, for the same
+# reason. ${1}: the root to wrap it in ("" the installer, /tmpRoot DSM).
+nvmeWrap() {
+  NVME="${1}/usr/sbin/nvme"
+  REAL="${1}/usr/syno/bin/nvme.real"
+  [ -f "${1}/usr/sbin/nvme.real" ] && mv -f "${1}/usr/sbin/nvme.real" "${REAL}"
+  if [ -f "${NVME}" ] && ! grep -q "arc nvme capacity" "${NVME}" 2>/dev/null; then
+    mv -f "${NVME}" "${REAL}"
+  fi
+  [ -f "${REAL}" ] || return 0
+  cat >"${NVME}" <<'EOF'
+#!/bin/sh
+# arc nvme capacity wrapper (epyc7003ntb): fill a tnvmcap/nvmcap left at 0,
+# and answer what DSM's dual-pool namespace code asks of a second (remote)
+# controller and of NVMe reservations, for a drive that has one controller
+# (a phantom remote controller, local cntlid + 1, attaching to it is a no-op)
+# and no reservations (ONCS bit 5 clear; this host is the only one).
+REAL=/usr/syno/bin/nvme.real
+case "$1" in
+  id-ctrl | id-ns | resv-register | resv-acquire | resv-release | resv-report) ;;
+  get-feature | set-feature | list-ctrl | attach-ns | detach-ns | create-ns | delete-ns) ;;
+  *) exec "${REAL}" "$@" ;;
+esac
+CMD="$1"; DEV=""; NS=""; P=""; FID=""; CL=""
+for A in "$@"; do
+  case "${A}" in /dev/nvme*) DEV="${A#/dev/nvme}" ;; esac
+  case "${P}" in -n) NS="${A}" ;; -f) FID="${A}" ;; -c) CL="${A}" ;; esac
+  case "${A}" in
+    --namespace-id=*) NS="${A#*=}" ;; --feature-id=*) FID="${A#*=}" ;; --controllers=*) CL="${A#*=}" ;;
+  esac
+  P="${A}"
+done
+CTRL=""
+[ -n "${DEV}" ] && CTRL="nvme${DEV%%n*}"
+case "${DEV}" in *n*) [ -z "${NS}" ] && NS="${DEV#*n}" ;; esac
+[ -n "${CTRL}" ] && [ -c "/dev/${CTRL}" ] || exec "${REAL}" "$@"
+
+S=/tmp/arc-nvme.${CTRL}
+# nsBytes <id-ns output>: the size of the namespace it describes
+nsBytes() {
+  Z=0; LBADS=9
+  while IFS= read -r L; do
+    case "${L}" in
+      "nsze "*) Z="${L##*: }" ;;
+      "lbaf "*"(in use)"*) LBADS="${L#*lbads:}"; LBADS="${LBADS%% *}" ;;
+    esac
+  done <<EOT
+$1
+EOT
+  echo $((Z * (1 << LBADS)))
+}
+
+case "${CMD}" in
+id-ctrl | id-ns)
+  OUT="$("${REAL}" "$@")"; RC=$?
+  T=0; NG=""
+  if [ "${RC}" -eq 0 ]; then
+    if [ "${CMD}" = "id-ctrl" ]; then
+      # every allocated namespace, attached here or not
+      if [ -f "${S}.tnvmcap" ]; then
+        read -r T <"${S}.tnvmcap"
+      else
+        while IFS= read -r L; do
+          case "${L}" in
+            "["*"]:"*)
+              I="$("${REAL}" id-ns "/dev/${CTRL}" -n "$((${L##*]:}))" -f 2>/dev/null)" &&
+                T=$((T + $(nsBytes "${I}"))) ;;
+          esac
+        done <<EOT
+$("${REAL}" list-ns "/dev/${CTRL}" -a 2>/dev/null)
+EOT
+        [ "${T}" -gt 0 ] && printf '%s\n' "${T}" >"${S}.tnvmcap"
+      fi
+    else
+      T=$(nsBytes "${OUT}")
+      # DSM tells namespaces apart by nguid, else eui64; with both 0 (QEMU's
+      # default) every namespace is the same one to it. Give such a
+      # namespace an nguid of its own: "a7c" + nsid + the end of the drive's
+      # serial, the same at every boot.
+      ID=0
+      while IFS= read -r L; do
+        case "${L}" in
+          "nguid "*) case "${L##*: }" in *[1-9a-f]*) ID=1 ;; esac ;;
+          "eui64 "*) case "${L##*: }" in *[1-9a-f]*) ID=1 ;; esac ;;
+        esac
+      done <<EOT
+${OUT}
+EOT
+      NG=""
+      if [ "${ID}" = 0 ] && [ -n "${NS}" ] && [ -f "/sys/class/nvme/${CTRL}/serial" ]; then
+        read -r SN <"/sys/class/nvme/${CTRL}/serial"
+        while [ "${#SN}" -gt 12 ]; do SN="${SN#?}"; done
+        NG="$(printf 'a7c%05x' "$((NS))")"
+        while [ -n "${SN}" ] && [ "${#NG}" -lt 32 ]; do
+          NG="${NG}$(printf '%02x' "'${SN%"${SN#?}"}")"; SN="${SN#?}"
+        done
+        while [ "${#NG}" -lt 32 ]; do NG="${NG}0"; done
+      fi
+    fi
+  fi
+  [ -n "${OUT}" ] && while IFS= read -r L; do
+    case "${L}" in
+      "tnvmcap "*": 0" | "nvmcap "*": 0")
+        [ "${T}" -gt 0 ] && L="${L%0}${T}" ;;
+      "nguid "*)
+        [ -n "${NG}" ] && L="${L%%: *}: ${NG}" ;;
+    esac
+    printf '%s\n' "${L}"
+  done <<EOT
+${OUT}
+EOT
+  exit "${RC}"
+  ;;
+esac
+
+# Controller facts, cached per boot in /tmp: oncs, cntlid, the number of
+# controllers in its subsystem, the phantom's cntlid (-1: none needed), cmic.
+PH=""; CMIC=""
+[ -f "${S}.ctrl" ] && read -r ONCS CNTLID NCTRL PH CMIC <"${S}.ctrl"
+if [ -z "${CMIC}" ]; then
+  ONCS=0; CNTLID=0; NCTRL=0; CMIC=0
+  "${REAL}" id-ctrl "/dev/${CTRL}" 2>/dev/null >"${S}.idctrl"
+  while IFS=': ' read -r K V; do
+    case "${K}" in oncs) ONCS="${V}" ;; cntlid) CNTLID="${V}" ;; cmic) CMIC="${V}" ;; esac
+  done <"${S}.idctrl"
+  "${REAL}" list-ctrl "/dev/${CTRL}" 2>/dev/null >"${S}.lctrl"
+  while IFS= read -r L; do
+    case "${L}" in "num of ctrls present: "*) NCTRL="${L##*: }" ;; esac
+  done <"${S}.lctrl"
+  case "${CNTLID}" in 0x*) ;; *) CNTLID="0x${CNTLID}" ;; esac
+  ONCS=$((ONCS)); CNTLID=$((CNTLID)); CMIC=$((CMIC)); PH=-1
+  [ "${NCTRL}" = 1 ] && PH=$(((CNTLID + 1) & 65535))
+  printf '%s %s %s %s %s\n' "${ONCS}" "${CNTLID}" "${NCTRL}" "${PH}" "${CMIC}" >"${S}.ctrl"
+fi
+
+case "${CMD}" in
+create-ns | delete-ns)
+  if [ "${CMD}" = "create-ns" ] && [ $((CMIC & 2)) -eq 0 ]; then
+    # NMIC 1 (shared) on a drive with one controller becomes 0
+    N=$#; P=""
+    for A in "$@"; do
+      case "${P}" in -m | --nmic) case "${A}" in 1 | 0x1) A=0 ;; esac ;; esac
+      case "${A}" in --nmic=1 | --nmic=0x1) A="--nmic=0" ;; esac
+      set -- "$@" "${A}"; P="${A}"
+    done
+    shift "${N}"
+  fi
+  OUT="$("${REAL}" "$@")"; RC=$?
+  [ -n "${OUT}" ] && printf '%s\n' "${OUT}"
+  # what was kept here about a namespace that is new or gone
+  if [ "${RC}" -eq 0 ]; then
+    case "${CMD}:${OUT}" in
+      create-ns:*"created nsid:"*) N="${OUT##*created nsid:}"; N="${N%%[!0-9]*}"; [ -n "${N}" ] && rm -f "${S}.ns${N}" "${S}.ns${N}.remote" ;;
+      delete-ns:*) rm -f "${S}.ns"* ;;
+    esac
+  fi
+  exit "${RC}"
+  ;;
+list-ctrl)
+  OUT="$("${REAL}" "$@")"; RC=$?
+  if [ "${RC}" -ne 0 ] || [ "${PH}" -lt 0 ]; then
+    [ -n "${OUT}" ] && printf '%s\n' "${OUT}"
+    exit "${RC}"
+  fi
+  # The phantom is in the subsystem, and on a namespace once attached to it,
+  # or while that namespace is attached to no controller here (it is the
+  # other port's, as a dual-port drive's remote namespaces are).
+  N=0; IDS=""
+  while IFS= read -r L; do
+    case "${L}" in "["*"]:"*) IDS="${IDS} ${L##*]:}"; N=$((N + 1)) ;; esac
+  done <<EOT
+${OUT}
+EOT
+  ADD=1
+  if [ -n "${NS}" ]; then
+    R=""; [ -f "${S}.ns${NS}.remote" ] && read -r R <"${S}.ns${NS}.remote"
+    [ -z "${R}" ] && { R=0; [ "${N}" = 0 ] && R=1; }
+    [ "${R}" = 1 ] || ADD=0
+  fi
+  [ "${ADD}" = 1 ] && { IDS="${IDS} $(printf '%#x' "${PH}")"; N=$((N + 1)); }
+  printf 'num of ctrls present: %s\n' "${N}"
+  I=0
+  for C in ${IDS}; do printf '[%4u]:%s\n' "${I}" "${C}"; I=$((I + 1)); done
+  exit 0
+  ;;
+attach-ns | detach-ns)
+  if [ "${PH}" -lt 0 ] || [ -z "${NS}" ] || [ -z "${CL}" ]; then exec "${REAL}" "$@"; fi
+  # the phantom's part is a no-op, the rest goes to the drive
+  REST=""; HIT=0; OIFS="${IFS}"; IFS=","
+  for C in ${CL}; do
+    if [ "$((C))" = "${PH}" ]; then HIT=1; else REST="${REST:+${REST},}${C}"; fi
+  done
+  IFS="${OIFS}"
+  [ "${HIT}" = 0 ] && exec "${REAL}" "$@"
+  R=0; [ "${CMD}" = "attach-ns" ] && R=1
+  printf '%s\n' "${R}" >"${S}.ns${NS}.remote"
+  [ -n "${REST}" ] && exec "${REAL}" "${CMD}" "/dev/${CTRL}" -n "${NS}" -c "${REST}"
+  printf '%s: Success, nsid:%s\n' "${CMD}" "${NS}"
+  exit 0
+  ;;
+esac
+
+# Reservations and the host identifier (feature 0x81): the drive's own when it
+# supports them, else kept here per namespace (S.nsN: key type holder gen).
+[ $((ONCS & 32)) -ne 0 ] && exec "${REAL}" "$@"
+case "${CMD}" in
+get-feature | set-feature)
+  case "$((FID))" in 129) ;; *) exec "${REAL}" "$@" ;; esac
+  HID=0; [ -f "${S}.hostid" ] && read -r HID <"${S}.hostid"
+  if [ "${CMD}" = "set-feature" ]; then
+    # the host identifier comes on stdin (-l 8): 8 bytes, little endian
+    IFS= read -r D || true
+    HID=0; I=0
+    while [ "${I}" -lt 8 ] && [ -n "${D}" ]; do
+      C="${D%"${D#?}"}"; D="${D#?}"
+      HID=$((HID | ($(printf '%d' "'${C}") << (I * 8))))
+      I=$((I + 1))
+    done
+    printf '%s\n' "${HID}" >"${S}.hostid"
+    printf 'set-feature:0x81 (Host Identifier), value:0x00000000, cdw12:00000000, save:0\n'
+  else
+    printf 'get-feature:0x81 (Host Identifier), Current value:00000000\n'
+    printf '\tHost Identifier (HOSTID):  %s\n' "$(printf '%u' "${HID}")"
+  fi
+  exit 0
+  ;;
+esac
+[ -n "${NS}" ] || exec "${REAL}" "$@"
+F="${S}.ns${NS}"
+KEY=0; TYPE=0; HOLD=0; GEN=0
+[ -f "${F}" ] && read -r KEY TYPE HOLD GEN <"${F}"
+CRKEY=0; NRKEY=0; PRKEY=0; RTYPE=0; ACT=0; IEKEY=0; P=""
+for A in "$@"; do
+  case "${P}" in
+    -c) CRKEY="${A}" ;; -k) NRKEY="${A}" ;; -p) PRKEY="${A}" ;; -t) RTYPE="${A}" ;;
+    -r | -a) ACT="${A}" ;;
+  esac
+  case "${A}" in
+    --crkey=*) CRKEY="${A#*=}" ;; --nrkey=*) NRKEY="${A#*=}" ;; --prkey=*) PRKEY="${A#*=}" ;;
+    --rtype=*) RTYPE="${A#*=}" ;; --rrega=* | --racqa=* | --rrela=*) ACT="${A#*=}" ;;
+    --iekey | -i) IEKEY=1 ;;
+  esac
+  P="${A}"
+done
+conflict() {
+  echo "NVMe status: RESERVATION_CONFLICT: The command was aborted due to a conflict with a reservation held on the accessed namespace(0x83)"
+  exit 22
+}
+save() { printf '%s %s %s %s\n' "${KEY}" "${TYPE}" "${HOLD}" "${GEN}" >"${F}"; }
+case "${CMD}" in
+resv-register)
+  case "${ACT}" in
+    0) [ "${KEY}" != 0 ] && [ "${KEY}" != "${NRKEY}" ] && [ "${IEKEY}" = 0 ] && conflict
+       KEY="${NRKEY}" ;;
+    1) [ "${IEKEY}" = 0 ] && [ "${KEY}" != "${CRKEY}" ] && conflict
+       KEY=0; TYPE=0; HOLD=0 ;;
+    2) [ "${KEY}" = 0 ] && conflict
+       [ "${IEKEY}" = 0 ] && [ "${KEY}" != "${CRKEY}" ] && conflict
+       KEY="${NRKEY}" ;;
+    *) exec "${REAL}" "$@" ;;
+  esac
+  GEN=$((GEN + 1)); save
+  echo "NVME Reservation  success"
+  ;;
+resv-acquire)
+  { [ "${KEY}" = 0 ] || [ "${KEY}" != "${CRKEY}" ]; } && conflict
+  case "${ACT}" in
+    0) [ "${HOLD}" = 1 ] && [ "${TYPE}" != "${RTYPE}" ] && conflict ;;
+    1 | 2) GEN=$((GEN + 1)) ;;
+    *) exec "${REAL}" "$@" ;;
+  esac
+  HOLD=1; TYPE="${RTYPE}"; save
+  echo "NVME Reservation Acquire success"
+  ;;
+resv-release)
+  { [ "${KEY}" = 0 ] || [ "${KEY}" != "${CRKEY}" ]; } && conflict
+  case "${ACT}" in
+    0) if [ "${HOLD}" = 1 ]; then
+         [ "${TYPE}" != "${RTYPE}" ] && { echo "NVMe status: INVALID_FIELD: A reserved coded value or an unsupported value in a defined field(0x4002)"; exit 22; }
+         HOLD=0; TYPE=0
+       fi ;;
+    1) KEY=0; TYPE=0; HOLD=0; GEN=$((GEN + 1)) ;;
+    *) exec "${REAL}" "$@" ;;
+  esac
+  save
+  echo "NVME Reservation Release success"
+  ;;
+resv-report)
+  HID=0; [ -f "${S}.hostid" ] && read -r HID <"${S}.hostid"
+  N=0; [ "${KEY}" != 0 ] && N=1
+  RT=0; [ "${HOLD}" = 1 ] && RT="${TYPE}"
+  printf '{\n  "gen" : %s,\n  "rtype" : %s,\n  "regctl" : %s,\n  "ptpls" : 0,\n  "regctls" : [' "${GEN}" "${RT}" "${N}"
+  if [ "${N}" = 1 ]; then
+    printf '\n    {\n      "cntlid" : %s,\n      "rcsts" : %s,\n      "hostid" : %s,\n      "rkey" : %s\n    }\n  ' \
+      "${CNTLID}" "${HOLD}" "$(printf '%u' "${HID}")" "$(printf '%u' "${KEY}")"
+  fi
+  printf ']\n}\n'
+  ;;
+esac
+exit 0
+EOF
+  chmod 755 "${NVME}"
+}
+
 if [ "${1}" = "early" ]; then
   echo "Installing addon misc - ${1}"
 
@@ -34,6 +364,17 @@ if [ "${1}" = "early" ]; then
     # for epyc7003ntb console error "sh: invalid number 'Read error'"
     sed -i 's/^main "\$@"$/# main "\$@"/' "/usr/syno/sbin/i2c_hb_checker.sh" 2>/dev/null || true
     sed -i -E 's/169\.254\.4\.(1|2)/127.0.0.1/g; s/ --interface ntb_eth[0-9]{1,2}//g; s/check_ntb_connection$/exit 0 # check_ntb_connection/' /usr/syno/share/clusterInstall.sh || true
+    # A clean install lays out the drives' NVMe namespaces (installer.sh -n,
+    # "synostgcore --init-ns") only when both controllers are in junior. One
+    # controller never is: without it a drive that is not laid out yet (any
+    # new drive, one namespace) has no system namespace and the install fails
+    # ("No disk to create system", error_mkfs). Do it on a clean install when
+    # no drive is laid out yet: --init-ns deletes and makes every namespace
+    # again, also those of drives that are laid out already.
+    F="/usr/syno/sbin/installer.sh"
+    if [ -f "${F}" ] && ! grep -q "arc: one controller" "${F}"; then
+      sed -i '/# For FSDN Namespace root, we need to prepare namespace before create raid/i\	[ "${DO_CLEAN_ALL}" = yes ] \&\& [ "${DO_PREPARE_NAMESPACE}" != yes ] \&\& [ -z "${InstallableDisks}" ] \&\& DoOrExit CREATE_NS /usr/syno/bin/synostgcore --init-ns # arc: one controller lays out its namespaces itself' "${F}"
+    fi
 
     # synomulticontroller is a symlink to scemd (the multicall HA/NTB daemon binary).
     # On a single-node redpill box there's no real NTB peer, so the genuine binary
@@ -63,9 +404,8 @@ exit 0
 EOF
       chmod +x "${SMC}"
     fi
-    # support_dual_pool="no" and partition_curr_version="9" (single pool, the
-    # DSM 7 layout instead of the FSDN meta namespace) are platform synoinfo
-    # in arc-configs (platforms.yml epyc7003ntb).
+    # The installer lays out and checks the drives' namespaces too.
+    nvmeWrap ""
   fi
 
 elif [ "${1}" = "patches" ]; then
@@ -272,60 +612,8 @@ EOF
     mkdir -p "/tmpRoot/usr/lib/systemd/system/sysinit.target.wants"
     ln -sf /usr/lib/systemd/system/arc-ntb-eth0.service "/tmpRoot/usr/lib/systemd/system/sysinit.target.wants/arc-ntb-eth0.service"
 
-    # DSM Enterprise sizes an NVMe drive from "nvme id-ctrl"'s tnvmcap
-    # (libsynonvme SYNONVMeCharDevSizeGet), which a drive may leave 0 - QEMU's
-    # does, and so do drives that report no capacity there. Storage Manager
-    # then shows 0 bytes and offers no drive for a storage pool. Wrap nvme so
-    # a 0 tnvmcap (id-ctrl) or nvmcap (id-ns) is the namespaces' real size;
-    # every other answer is the real binary's, unchanged.
-    # The real binary goes to /usr/syno/bin: DSM's AppArmor profiles (e.g.
-    # synostgdisk's) may execute /usr/sbin/nvme and /usr/syno/bin/*, but not
-    # /usr/sbin/nvme.real. The wrapper uses shell builtins only, for the same
-    # reason.
-    NVME="/tmpRoot/usr/sbin/nvme"
-    REAL="/tmpRoot/usr/syno/bin/nvme.real"
-    [ -f "/tmpRoot/usr/sbin/nvme.real" ] && mv -f "/tmpRoot/usr/sbin/nvme.real" "${REAL}"
-    if [ -f "${NVME}" ] && ! grep -q "arc nvme capacity" "${NVME}" 2>/dev/null; then
-      mv -f "${NVME}" "${REAL}"
-    fi
-    if [ -f "${REAL}" ]; then
-      cat >"${NVME}" <<'EOF'
-#!/bin/sh
-# arc nvme capacity wrapper (epyc7003ntb): fill a tnvmcap/nvmcap left at 0.
-REAL=/usr/syno/bin/nvme.real
-case "$1" in id-ctrl | id-ns) ;; *) exec "${REAL}" "$@" ;; esac
-DEV=""; NS=""; P=""
-for A in "$@"; do
-  case "${A}" in /dev/nvme*) DEV="${A#/dev/nvme}" ;; esac
-  [ "${P}" = "-n" ] && NS="${A}"
-  case "${A}" in --namespace-id=*) NS="${A#*=}" ;; esac
-  P="${A}"
-done
-OUT="$("${REAL}" "$@")"; RC=$?
-CTRL=""
-[ -n "${DEV}" ] && CTRL="nvme${DEV%%n*}"
-case "${DEV}" in *n*) [ -z "${NS}" ] && NS="${DEV#*n}" ;; esac
-T=0
-if [ "${RC}" -eq 0 ] && [ -n "${CTRL}" ]; then
-  if [ "$1" = "id-ctrl" ]; then
-    for B in /sys/block/${CTRL}n*; do
-      [ -f "${B}/size" ] && read -r S <"${B}/size" && T=$((T + S * 512))
-    done
-  elif [ -n "${NS}" ] && [ -f "/sys/block/${CTRL}n${NS}/size" ]; then
-    read -r S <"/sys/block/${CTRL}n${NS}/size" && T=$((S * 512))
-  fi
-fi
-[ -n "${OUT}" ] && printf '%s\n' "${OUT}" | while IFS= read -r L; do
-  case "${L}" in
-    "tnvmcap "*": 0" | "nvmcap "*": 0")
-      [ "${T}" -gt 0 ] && L="${L%0}${T}" ;;
-  esac
-  printf '%s\n' "${L}"
-done
-exit "${RC}"
-EOF
-      chmod 755 "${NVME}"
-    fi
+    # DSM's namespace, reservation and remote-controller calls, see nvmeWrap.
+    nvmeWrap /tmpRoot
   fi
 
   # pci.ids
