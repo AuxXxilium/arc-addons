@@ -908,6 +908,39 @@ m2_drive(){
     fi
 }
 
+# NVMe drives in drive bays (all-flash models such as the PAS7700) are DSM's
+# internal data drives, not M.2 cache drives: synodisk lists them as
+# internal, never as cache, so m2_drive skipped them and they never reached
+# the host db. With drive rule version 3 a drive missing from the db is
+# "not_in_support" and not selectable, and a storage pool cannot be made.
+# They go in the host db like SATA/SAS drives instead (not in the M.2 list,
+# which would also switch on M.2 pools).
+is_bay_nvme(){
+    # $1 is /sys/block/nvme0n1 etc
+    local ctrl
+    ctrl="$(basename -- "$1")"
+    ctrl="${ctrl%n[0-9]*}"
+    if /usr/syno/bin/synodisk --enum -t cache 2>/dev/null | grep -q "/dev/${ctrl}"; then
+        return 1
+    fi
+    if [[ -z $internal_disks ]]; then
+        internal_disks="$(/usr/syno/bin/synodisk --enum -t internal 2>/dev/null | awk '/Disk path:/ {print $NF}')"
+    fi
+    printf '%s\n' "$internal_disks" | grep -qx "/dev/${ctrl}"
+}
+
+getbaynvmeinfo(){
+    # $1 is /sys/block/nvme0n1 etc
+    local bmodel bfw bsize
+    bmodel="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$1/device/model")"
+    bfw="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$1/device/firmware_rev")"
+    bsize=$(get_size_gb "$1")
+    if [[ $bmodel && $bfw && $bsize ]]; then
+        hdlist+=("${bmodel},${bfw},${bsize}")
+        drivelist+=("${bmodel}")
+    fi
+}
+
 for d in /sys/block/*; do
     # $d is /sys/block/sata1 etc
     case "$(basename -- "${d}")" in
@@ -932,7 +965,11 @@ for d in /sys/block/*; do
         ;;
         nvme*)
             if [[ $d =~ nvme[0-9][0-9]?n[0-9][0-9]?$ ]]; then
-                m2_drive "$d" "nvme"
+                if is_bay_nvme "$d"; then
+                    getbaynvmeinfo "$d"
+                else
+                    m2_drive "$d" "nvme"
+                fi
             fi
         ;;
         nvc*)  # M.2 SATA drives (in PCIe M2D18 or M2S17 only?)

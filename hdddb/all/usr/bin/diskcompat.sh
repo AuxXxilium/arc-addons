@@ -35,7 +35,11 @@ _log() {
 }
 
 disk_size_gb() {
-  SECTORS="$(tr -d '\r\n' <"/sys/block/${1}/size" 2>/dev/null)"
+  # synostorage names an NVMe drive by its controller (nvme0), the block
+  # device is its namespace (nvme0n1)
+  SIZE_FILE="/sys/block/${1}/size"
+  [ -f "${SIZE_FILE}" ] || SIZE_FILE="/sys/block/${1}n1/size"
+  SECTORS="$([ -f "${SIZE_FILE}" ] && tr -d '\r\n' <"${SIZE_FILE}" 2>/dev/null)"
   case "${SECTORS}" in
     *[!0-9]* | "") echo 0 ;;
     *) awk -v sectors="${SECTORS}" 'BEGIN { printf "%d\n", (sectors * 512 / 1000 / 1000 / 1000) + 0.5 }' ;;
