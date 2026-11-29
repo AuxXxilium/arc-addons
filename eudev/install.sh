@@ -35,6 +35,42 @@ _find_ko() {
   done
 }
 
+# Every module file under module root $1 as depmod names it (relative path),
+# by name. The prune of ./update is belt and braces: the GPU check of the
+# modules stage merges or deletes the directory before anything asks.
+_ko_list() {
+  [ -d "${1}" ] || return 0
+  (cd "${1}" && find . -path ./update -prune -o -type f -name "*.ko" -print | sed 's|^\./||' | sort)
+}
+
+# DSM's own modules.order and modules.dep of its module tree $1, saved to
+# /tmp before arc's modules go over it (the late stage merges with them).
+_save_dsm_order() {
+  rm -f /tmp/eudev.dsm.order /tmp/eudev.dsm.dep
+  [ -f "${1}/modules.order" ] && cp -f "${1}/modules.order" /tmp/eudev.dsm.order
+  [ -f "${1}/modules.dep" ] && cp -f "${1}/modules.dep" /tmp/eudev.dsm.dep
+  return 0
+}
+
+# modules.order for DSM's module tree $1, merged rather than replaced: the
+# ramdisk's order (the package's, which ranks DSM's own in-tree modules where
+# the kernel does and puts arc's preference list over the conflicts), then
+# what DSM's own modules.order lists beyond it, then the rest of the tree in
+# the order DSM's depmod had it (modules.dep), then by name; only modules the
+# tree has. DSM ships no modules.order itself, so the last two are its
+# modules outside the kernel's tree (synobios, its v2 drivers, ...).
+_merge_order() {
+  {
+    cat /usr/lib/modules/modules.order 2>/dev/null
+    cat /tmp/eudev.dsm.order 2>/dev/null
+    sed -n 's/^\([^:]*\.ko\):.*/\1/p' /tmp/eudev.dsm.dep 2>/dev/null
+    _ko_list "${1}"
+  } | awk 'NF && !seen[$0]++' | while read -r _L; do
+    [ -f "${1}/${_L}" ] && echo "${_L}"
+  done >"${1}/modules.order.new"
+  mv -f "${1}/modules.order.new" "${1}/modules.order"
+}
+
 # Delete the named modules from the module root.
 _rm_ko() {
   for _M in "$@"; do
@@ -149,14 +185,20 @@ elif [ "${1}" = "modules" ]; then
 
   [ -e /usr/lib/modules/modules.builtin ] || : > /usr/lib/modules/modules.builtin
 
-  # The prune of ./update is belt and braces: the GPU check above already
-  # merged or deleted the directory, so on both layouts -path ./update should
-  # no longer match anything by the time we get here.
-  if [ -d /usr/lib/modules ]; then
-    (cd /usr/lib/modules && find . -path ./update -prune -o -type f -name "*.ko" -print \
-      | sed 's|^\./||' | sort) > /usr/lib/modules/modules.order
+  # depmod ranks the modules that claim the same alias by modules.order, and
+  # modprobe <modalias> loads them in that rank: the first that binds the
+  # device has it. arc-modules ships the order (the kernel's for DSM's own
+  # modules, then its own, its preference list for the conflicts) and arc
+  # puts it here; its lines also name modules this ramdisk does not carry,
+  # which depmod skips, and the late stage needs them for DSM's tree. What
+  # it does not list (a module added by hand, a custom kernel's) goes after
+  # it by name. Without one the order is the alphabet, as it always was.
+  if [ -s /usr/lib/modules/modules.order ]; then
+    echo "eudev: modules.order from the modules package"
+    _ko_list /usr/lib/modules | awk 'NR==FNR {seen[$0]=1; next} !seen[$0]' \
+      /usr/lib/modules/modules.order - >>/usr/lib/modules/modules.order
   else
-    : > /usr/lib/modules/modules.order
+    _ko_list /usr/lib/modules >/usr/lib/modules/modules.order
   fi
 
   /usr/sbin/depmod -a || echo "boot depmod skipped"
@@ -257,6 +299,8 @@ elif [ "${1}" = "late" ]; then
         SKIPOVERLAY=true
       fi
     fi
+    # DSM's own tree as it is now (restored or still stock), before ours goes over it
+    _save_dsm_order "${MODDIR}"
     if [ "${SKIPOVERLAY}" != true ]; then
       /tmpRoot/usr/bin/cp -rpf /usr/lib/modules/* "${MODDIR}" 2>/dev/null || true
       isChange=true
@@ -274,6 +318,7 @@ elif [ "${1}" = "late" ]; then
       echo "eudev: WARNING - module backup is unreadable, keeping modules as-is."
       /tmpRoot/usr/bin/rm -f "${MODBAK}" 2>/dev/null || true
     fi
+    _save_dsm_order "${MODDIR}"
     for L in $(grep -v '^\s*$\|^\s*#' /addons/modulelist 2>/dev/null | awk 'NF==2 {print $1"###"$2}'); do
       O="${L%%###*}"
       M="${L##*###}"
@@ -301,8 +346,22 @@ elif [ "${1}" = "late" ]; then
   echo "isChange: ${isChange}"
   if [ "${isChange}" = true ]; then
     [ -f /usr/lib/modules/modules.builtin ] && cp -f /usr/lib/modules/modules.builtin /tmpRoot/usr/lib/modules/modules.builtin
-    [ -f /usr/lib/modules/modules.order ] && cp -f /usr/lib/modules/modules.order /tmpRoot/usr/lib/modules/modules.order
+    _merge_order "${MODDIR}"
+    echo "eudev: modules.order of DSM merged, $(wc -l <"${MODDIR}/modules.order") modules"
     /usr/sbin/depmod -a -b /tmpRoot || echo "dsm depmod skipped"
+  fi
+  rm -f /tmp/eudev.dsm.order /tmp/eudev.dsm.dep
+
+  # The package's softdeps (a fallback driver loads after the specific ones),
+  # for DSM's udev and modprobe too; gone again with a package that has none.
+  # /usr/lib/modprobe.d: DSM's libkmod reads /lib/modprobe.d (/lib is usr/lib),
+  # /run and /usr/etc, not /etc/modprobe.d.
+  rm -f /tmpRoot/etc/modprobe.d/arc-modules.conf 2>/dev/null || true
+  if [ -f /usr/lib/modprobe.d/arc-modules.conf ]; then
+    mkdir -p /tmpRoot/usr/lib/modprobe.d
+    cp -f /usr/lib/modprobe.d/arc-modules.conf /tmpRoot/usr/lib/modprobe.d/arc-modules.conf
+  else
+    rm -f /tmpRoot/usr/lib/modprobe.d/arc-modules.conf 2>/dev/null || true
   fi
 
   # Restore kvm module
