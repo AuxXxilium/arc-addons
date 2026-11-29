@@ -614,6 +614,26 @@ EOF
 
     # DSM's namespace, reservation and remote-controller calls, see nvmeWrap.
     nvmeWrap /tmpRoot
+
+    # Classic storage: support_dual_pool "no" and partition_curr_version "9"
+    # in Arc's synoinfo, for SATA, SAS/HBA and plain NVMe drives. The system
+    # then sits on every drive, as on any other DSM. libsynostoragecore lets a
+    # drive join the system RAID only when it is an NVMe system namespace
+    # (SYNOStgCorePartitionCanJoinSystem is SYNOStgCoreNSIsSysNS), so a pool
+    # on drives that already hold md0 wipes their partitions and fails
+    # ("Failed to create system partition"). libarc_canjoin.so (src/) answers
+    # yes while dual pool is off and DSM's own answer while it is on. It is
+    # preloaded, so it needs no offsets and DSM's files stay as they are.
+    PRELOAD="/tmpRoot/etc/ld.so.preload"
+    CANJOIN="/usr/lib/libarc_canjoin.so"
+    if [ "$(/bin/get_key_value /tmpRoot/etc.defaults/synoinfo.conf support_dual_pool)" = "no" ] && [ -f "${CANJOIN}" ]; then
+      cp -pf "${CANJOIN}" "/tmpRoot${CANJOIN}"
+      chmod 755 "/tmpRoot${CANJOIN}"
+      grep -qx "${CANJOIN}" "${PRELOAD}" 2>/dev/null || echo "${CANJOIN}" >>"${PRELOAD}"
+    elif [ -f "${PRELOAD}" ]; then
+      sed -i "\|^${CANJOIN}\$|d" "${PRELOAD}"
+      [ -s "${PRELOAD}" ] || rm -f "${PRELOAD}"
+    fi
   fi
 
   # pci.ids

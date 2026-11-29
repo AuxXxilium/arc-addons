@@ -163,6 +163,10 @@ if [ -f "/usr/lib/systemd/system/nvmesystem.service" ] || [ -f "/usr/lib/systemd
   sed -i 's/t="normal"!==this.portType/t="normal"!==this.portType\&\&"cache"!==this.portType/g' "${FILE_JS}"       # [42218,64570)
   sed -i 's/return"normal"===this.portType/return"normal"===this.portType||"cache"===this.portType/g' "${FILE_JS}" # [42218,64570)
 fi
+# FSDN models without dual pool (PAS7700 with support_dual_pool "no"): the
+# create-pool wizard passes no availableDisks to checkReserveForController and
+# stops on a TypeError at its drive step, so Next does nothing.
+sed -i 's/checkReserveForController(e){let{newSelDisks:t,availableDisks:s}=e;/&if(!s)return!0;/' "${FILE_JS}"
 gzip -c "${FILE_JS}" >"${FILE_GZ}"
 /usr/bin/arc-backup.sh seal "${FILE_GZ}"
 
