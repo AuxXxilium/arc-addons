@@ -621,9 +621,13 @@ EOF
     # drive join the system RAID only when it is an NVMe system namespace
     # (SYNOStgCorePartitionCanJoinSystem is SYNOStgCoreNSIsSysNS), so a pool
     # on drives that already hold md0 wipes their partitions and fails
-    # ("Failed to create system partition"). libarc_canjoin.so (src/) answers
-    # yes while dual pool is off and DSM's own answer while it is on. It is
-    # preloaded, so it needs no offsets and DSM's files stay as they are.
+    # ("Failed to create system partition"). And IsModelNeedDiskJoinSystem
+    # says no on a model with support_all_disks_system, so a new or
+    # replacement drive got its system partitions but never joined md0/md1
+    # (synostg_system_monitor joins only drives in the dual-pool layout).
+    # libarc_canjoin.so (src/) answers both as any other DSM while dual pool
+    # is off and keeps DSM's own answers while it is on. It is preloaded, so
+    # it needs no offsets and DSM's files stay as they are.
     PRELOAD="/tmpRoot/etc/ld.so.preload"
     CANJOIN="/usr/lib/libarc_canjoin.so"
     if [ "$(/bin/get_key_value /tmpRoot/etc.defaults/synoinfo.conf support_dual_pool)" = "no" ] && [ -f "${CANJOIN}" ]; then
