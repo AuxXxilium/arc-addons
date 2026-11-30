@@ -24,6 +24,18 @@
  * DSM, so every drive may join it and is joined as on any other DSM. With it
  * on, DSM's own answers are kept.
  *
+ * Expanding or migrating a pool (and adding a drive to an SSD cache) first
+ * builds a "raid meta" for each of its RAIDs: RaidMetaCreateStart() makes a
+ * RAID 1 (md3xx) from partition 1 of every member and mounts it, and the
+ * reshape keeps its mdadm backup file there (RAIDBkpFilePathGet ->
+ * RaidMetaGetMountPath). On the dual-pool layout partition 1 of a data
+ * namespace is free, as the system sits on its own namespace. In classic
+ * storage partition 1 is the system (md0) itself, so mdadm cannot use it and
+ * every expansion stopped before it began. While dual pool is off no raid
+ * meta is made or removed, and the backup file goes to a folder on the
+ * system partition, which every drive holds. With it on, DSM's own functions
+ * run (looked up with dlsym(RTLD_NEXT)).
+ *
  * Preloaded through /etc/ld.so.preload (misc addon, only when dual pool is
  * off). No libc, only weak references: a process without libsynocore or
  * libsynostoragecore loads it unchanged.
@@ -39,6 +51,17 @@ extern int SLIBCSupportSysAdjust(void) __attribute__((weak));
 extern int SLIBCSupportAllDisksSystem(void) __attribute__((weak));
 extern int SLIBCSupportInstallOnlyDev(void) __attribute__((weak));
 extern int SYNOStgCoreNSIsSysNS(const char *path) __attribute__((weak));
+extern void *dlsym(void *handle, const char *symbol) __attribute__((weak));
+
+#define ARC_RTLD_NEXT ((void *)-1l)
+
+/* Where a reshape keeps its backup file while dual pool is off. */
+static const char raid_bkp_dir[] = "/var/lib/space/arc_raid_bkp";
+
+static void *next_sym(const char *name)
+{
+    return dlsym ? dlsym(ARC_RTLD_NEXT, name) : (void *)0;
+}
 
 static int dual_pool(void)
 {
@@ -68,4 +91,41 @@ int IsModelNeedDiskJoinSystem(void)
     if (dual_pool() && on(SLIBCSupportAllDisksSystem))
         return 0;
     return !on(SLIBCSupportInstallOnlyDev);
+}
+
+/* The raid meta of a RAID (RAID_INFO *): none while dual pool is off. */
+int RaidMetaCreateStart(const void *raid)
+{
+    int (*f)(const void *);
+
+    if (!dual_pool())
+        return 0;
+    f = (int (*)(const void *))next_sym("RaidMetaCreateStart");
+    return f ? f(raid) : -1;
+}
+
+int RaidMetaStopDelete(const char *raid)
+{
+    int (*f)(const char *);
+
+    if (!dual_pool())
+        return 0;
+    f = (int (*)(const char *))next_sym("RaidMetaStopDelete");
+    return f ? f(raid) : -1;
+}
+
+int RaidMetaGetMountPath(const char *raid, char *buf, int len)
+{
+    int (*f)(const char *, char *, int);
+    int i;
+
+    if (dual_pool()) {
+        f = (int (*)(const char *, char *, int))next_sym("RaidMetaGetMountPath");
+        return f ? f(raid, buf, len) : -1;
+    }
+    if (!raid || !buf || len < (int)sizeof(raid_bkp_dir))
+        return -1;
+    for (i = 0; i < (int)sizeof(raid_bkp_dir); i++)
+        buf[i] = raid_bkp_dir[i];
+    return 0;
 }

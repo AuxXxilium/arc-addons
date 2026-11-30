@@ -625,7 +625,11 @@ EOF
     # says no on a model with support_all_disks_system, so a new or
     # replacement drive got its system partitions but never joined md0/md1
     # (synostg_system_monitor joins only drives in the dual-pool layout).
-    # libarc_canjoin.so (src/) answers both as any other DSM while dual pool
+    # An expansion or migration first builds a "raid meta" RAID 1 from
+    # partition 1 of the members, which is md0 here, so it never started;
+    # the shim makes no raid meta and keeps the reshape backup file in
+    # /var/lib/space/arc_raid_bkp instead.
+    # libarc_canjoin.so (src/) answers all of these as any other DSM while dual pool
     # is off and keeps DSM's own answers while it is on. It is preloaded, so
     # it needs no offsets and DSM's files stay as they are.
     PRELOAD="/tmpRoot/etc/ld.so.preload"
