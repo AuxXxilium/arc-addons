@@ -36,6 +36,14 @@
  * system partition, which every drive holds. With it on, DSM's own functions
  * run (looked up with dlsym(RTLD_NEXT)).
  *
+ * After a crash during a reshape, RAIDAssemble finds the backup file only
+ * through /run/space/raid_meta/md*\/<md>_*, where the raid metas are mounted.
+ * So /run/space/raid_meta/md_arc links to that folder. It is made by
+ * RaidMetaStart(), which the boot-time assembly calls for the RAID on
+ * partition 1 (md0 here) before it assembles the pools, and again whenever
+ * a reshape asks for its backup path. RaidMetaStart() itself only ever
+ * failed on md0 ("Failed to start raid meta raid=/dev/md0").
+ *
  * Preloaded through /etc/ld.so.preload (misc addon, only when dual pool is
  * off). No libc, only weak references: a process without libsynocore or
  * libsynostoragecore loads it unchanged.
@@ -52,15 +60,29 @@ extern int SLIBCSupportAllDisksSystem(void) __attribute__((weak));
 extern int SLIBCSupportInstallOnlyDev(void) __attribute__((weak));
 extern int SYNOStgCoreNSIsSysNS(const char *path) __attribute__((weak));
 extern void *dlsym(void *handle, const char *symbol) __attribute__((weak));
+extern int mkdir(const char *path, unsigned int mode) __attribute__((weak));
+extern int symlink(const char *target, const char *path) __attribute__((weak));
 
 #define ARC_RTLD_NEXT ((void *)-1l)
 
-/* Where a reshape keeps its backup file while dual pool is off. */
+/* Where a reshape keeps its backup file while dual pool is off, and the
+ * link RAIDAssemble's search (/run/space/raid_meta/md*\/<md>_*) finds it by. */
 static const char raid_bkp_dir[] = "/var/lib/space/arc_raid_bkp";
+static const char raid_bkp_link[] = "/run/space/raid_meta/md_arc";
 
 static void *next_sym(const char *name)
 {
     return dlsym ? dlsym(ARC_RTLD_NEXT, name) : (void *)0;
+}
+
+static void raid_bkp_prepare(void)
+{
+    if (!mkdir || !symlink)
+        return;
+    mkdir(raid_bkp_dir, 0755);
+    mkdir("/run/space", 0755);
+    mkdir("/run/space/raid_meta", 0755);
+    symlink(raid_bkp_dir, raid_bkp_link);
 }
 
 static int dual_pool(void)
@@ -125,7 +147,20 @@ int RaidMetaGetMountPath(const char *raid, char *buf, int len)
     }
     if (!raid || !buf || len < (int)sizeof(raid_bkp_dir))
         return -1;
+    raid_bkp_prepare();
     for (i = 0; i < (int)sizeof(raid_bkp_dir); i++)
         buf[i] = raid_bkp_dir[i];
     return 0;
+}
+
+int RaidMetaStart(const char *raid)
+{
+    int (*f)(const char *);
+
+    if (!dual_pool()) {
+        raid_bkp_prepare();
+        return 0;
+    }
+    f = (int (*)(const char *))next_sym("RaidMetaStart");
+    return f ? f(raid) : -1;
 }

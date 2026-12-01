@@ -628,7 +628,9 @@ EOF
     # An expansion or migration first builds a "raid meta" RAID 1 from
     # partition 1 of the members, which is md0 here, so it never started;
     # the shim makes no raid meta and keeps the reshape backup file in
-    # /var/lib/space/arc_raid_bkp instead.
+    # /var/lib/space/arc_raid_bkp instead, linked as
+    # /run/space/raid_meta/md_arc so the boot assembly finds it after a
+    # crash during a reshape.
     # libarc_canjoin.so (src/) answers all of these as any other DSM while dual pool
     # is off and keeps DSM's own answers while it is on. It is preloaded, so
     # it needs no offsets and DSM's files stay as they are.
