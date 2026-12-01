@@ -78,6 +78,24 @@ _rm_ko() {
   done
 }
 
+# Thunderbolt / USB4 devices: approve every one as it appears. The kernel only
+# connects a device's PCIe tunnel (an NVMe or SATA enclosure, a TB3 dock's own
+# USB controller) once userspace writes 1 to its "authorized"; a PC does that
+# with boltd, DSM has nothing that would. Without it only what the BIOS already
+# connected before boot shows up - a disk plugged in later, or every disk on a
+# board whose BIOS leaves that to the OS, never does. The PCI rescan picks up
+# the new tunnel on kernels without PCIe hotplug (r1000nk/v1000nk). Written
+# here so the modules stage's udevd uses it, and copied to DSM with the other
+# rules in the late stage.
+_tb_rule() {
+  mkdir -p /usr/lib/udev/rules.d
+  cat >/usr/lib/udev/rules.d/99-arc-thunderbolt.rules <<'EOF'
+# Arc: approve Thunderbolt/USB4 devices (DSM has no boltd), then rescan PCI for
+# kernels without PCIe hotplug.
+ACTION=="add", SUBSYSTEM=="thunderbolt", ENV{DEVTYPE}=="thunderbolt_device", ATTR{authorized}=="0", ATTR{authorized}="1", RUN+="/bin/sh -c 'sleep 2; echo 1 > /sys/bus/pci/rescan'"
+EOF
+}
+
 if [ "${1}" = "early" ]; then
   echo "Installing addon eudev - ${1}"
 
@@ -88,6 +106,7 @@ if [ "${1}" = "early" ]; then
   fi
   tar -zxf "${EUDEVPKG}" -C /
   _link_kmod ""
+  _tb_rule
   exit 0
 
 elif [ "${1}" = "modules" ]; then
