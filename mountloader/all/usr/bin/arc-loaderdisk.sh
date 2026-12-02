@@ -95,20 +95,129 @@ sync_loader() {
   return 0
 }
 
+# Read-only and read-write.
+#
+# "mountLoaderDisk ro" mounts the three partitions read-only: a page that only
+# reads the loader (its configuration, the addon list, the module pack) then
+# writes nothing to the boot drive - no ext4 superblock, no FAT dirty flag.
+# "mountLoaderDisk rw" mounts them read-write, or remounts a read-only mount
+# read-write. Without a mode it is rw, as it always was, for the callers that
+# predate the modes (Arx's own scripts, older Arc Control releases).
+#
+# Who is writing is kept as one file per caller in RW_HOLDERS, named after its
+# process. An unmount request takes the caller's file away; once no live
+# writer is left, the partitions are flushed and remounted read-only for the
+# idle time before the deferred unmount. A read-only request while the disk is
+# mounted read-write leaves it read-write: someone else may be writing.
+RW_HOLDERS="${STATE_DIR}/rw-holders"
+
+# The request's mode: ro or rw among the arguments, rw without one.
+request_mode() {
+  local a mode="rw"
+  for a in "$@"; do
+    case "${a}" in ro|rw) mode="${a}" ;; esac
+  done
+  echo "${mode}"
+}
+
+# The process that asked: this script's parent, past arcsu (which runs the
+# script for callers that are not root) and an env or sudo in between.
+caller_pid() {
+  local p="${PPID}" n=0 comm
+  while [ "${n}" -lt 4 ]; do
+    comm="$(cat "/proc/${p}/comm" 2>/dev/null)"
+    case "${comm}" in
+      arcsu|sudo|env|arc-loaderdisk*) ;;
+      *) break ;;
+    esac
+    p="$(awk '/^PPid:/ {print $2}' "/proc/${p}/status" 2>/dev/null)"
+    [ -n "${p}" ] && [ "${p}" -gt 1 ] 2>/dev/null || break
+    n=$((n + 1))
+  done
+  echo "${p:-${PPID}}"
+}
+
+# How /mnt/pN is mounted now: ro, rw, or nothing.
+part_mode() {
+  awk -v m="/mnt/p${1}" '$2 == m { split($4, o, ","); r = o[1] } END { print r }' /proc/mounts 2>/dev/null
+}
+
+# Writers that are still running. The files of processes that are gone are
+# removed on the way: a caller that never sent its unmount request (it was
+# killed, or it is a one-off mount like loaderDisk.cgi's) holds nothing.
+live_rw_holders() {
+  local f n=0
+  for f in "${RW_HOLDERS}"/*; do
+    [ -e "${f}" ] || continue
+    if kill -0 "$(basename "${f}")" 2>/dev/null; then
+      n=$((n + 1))
+    else
+      rm -f "${f}"
+    fi
+  done
+  echo "${n}"
+}
+
+add_rw_holder() {
+  mkdir -p "${RW_HOLDERS}" 2>/dev/null
+  : > "${RW_HOLDERS}/$(caller_pid)"
+}
+
+drop_rw_holder() {
+  rm -f "${RW_HOLDERS}/$(caller_pid)" 2>/dev/null
+}
+
+# Each mounted partition read-write; checked, not assumed.
+remount_rw() {
+  local i
+  for i in 1 2 3; do
+    [ "$(part_mode "${i}")" = "ro" ] || continue
+    if mount -o remount,rw "/mnt/p${i}" 2>/dev/null && [ "$(part_mode "${i}")" = "rw" ]; then
+      log "Remounted /mnt/p${i} read-write"
+    else
+      log "ERROR: could not remount /mnt/p${i} read-write"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Each mounted partition read-only, after a flush. A partition with a file
+# still open for writing refuses (busy) and stays read-write; that is logged,
+# and the deferred unmount deals with it later.
+remount_ro() {
+  local i
+  sync_loader
+  for i in 1 2 3; do
+    [ "$(part_mode "${i}")" = "rw" ] || continue
+    if mount -o remount,ro "/mnt/p${i}" 2>/dev/null && [ "$(part_mode "${i}")" = "ro" ]; then
+      log "Remounted /mnt/p${i} read-only"
+    else
+      log "WARNING: /mnt/p${i} stays read-write (busy)"
+    fi
+  done
+}
+
 # Acquire lock to prevent concurrent execution
+#
+# Up to 15 seconds, in quarter seconds: a page of Arc Control asks for the disk
+# from several requests at once, and three tries two seconds apart let five of
+# eight simultaneous requests fail while the first one mounted.
+LOCK_TRIES=60
+LOCK_DELAY=0.25
 acquire_lock() {
   local retry=0
-  while [ $retry -lt $MAX_RETRY ]; do
+  while [ $retry -lt $LOCK_TRIES ]; do
     if mkdir "$LOCK_FILE" 2>/dev/null; then
       trap release_lock EXIT INT TERM
       log "Lock acquired"
       return 0
     fi
-    log "Lock exists, waiting... (attempt $((retry+1))/$MAX_RETRY)"
-    sleep $RETRY_DELAY
+    [ $((retry % 8)) -eq 0 ] && log "Lock exists, waiting... (attempt $((retry+1))/$LOCK_TRIES)"
+    sleep $LOCK_DELAY 2>/dev/null || sleep 1
     retry=$((retry+1))
   done
-  log "Failed to acquire lock after $MAX_RETRY attempts"
+  log "Failed to acquire lock after $LOCK_TRIES attempts"
   return 1
 }
 
@@ -182,7 +291,9 @@ cleanup() {
 }
 
 function mountLoaderDisk() {
-  log "mountLoaderDisk called with args: $*"
+  local mode
+  mode="$(request_mode "$@")"
+  log "mountLoaderDisk called with args: $* (${mode}, by $(caller_pid))"
   # In use again: a pending deferred unmount does not happen.
   rm -f "${UNMOUNT_AT}" 2>/dev/null
   
@@ -205,7 +316,14 @@ function mountLoaderDisk() {
     done
     
     if $all_mounted; then
-      log "All partitions already mounted"
+      if [ "${mode}" = "rw" ]; then
+        if ! remount_rw; then
+          release_lock
+          return 1
+        fi
+        add_rw_holder
+      fi
+      log "All partitions already mounted ($(part_mode 1)/$(part_mode 2)/$(part_mode 3))"
       release_lock
       return 0
     else
@@ -242,6 +360,13 @@ function mountLoaderDisk() {
   for i in 1 2 3; do
     if mount | grep -q " /mnt/p${i} "; then
       log "Partition p${i} already mounted, skipping"
+      if [ "${mode}" = "rw" ] && [ "$(part_mode "${i}")" = "ro" ]; then
+        if ! { mount -o remount,rw "/mnt/p${i}" 2>/dev/null && [ "$(part_mode "${i}")" = "rw" ]; }; then
+          log "ERROR: could not remount /mnt/p${i} read-write"
+          release_lock
+          return 1
+        fi
+      fi
       continue
     fi
     
@@ -258,8 +383,8 @@ function mountLoaderDisk() {
     local fstype
     fstype="$(blkid -o value -s TYPE "/dev/synoboot${i}" 2>/dev/null || echo "")"
     while [ $retry -lt $MAX_RETRY ]; do
-      if mount ${fstype:+-t "${fstype}"} "/dev/synoboot${i}" "/mnt/p${i}" 2>/dev/null; then
-        log "Successfully mounted /dev/synoboot${i} (type: ${fstype:-auto})"
+      if mount ${fstype:+-t "${fstype}"} -o "${mode}" "/dev/synoboot${i}" "/mnt/p${i}" 2>/dev/null; then
+        log "Successfully mounted /dev/synoboot${i} (type: ${fstype:-auto}, ${mode})"
         break
       fi
       log "Mount failed, retrying... (attempt $((retry+1))/$MAX_RETRY)"
@@ -350,7 +475,8 @@ function mountLoaderDisk() {
   # Source the mount state
   . "${MOUNT_STATE}"
   
-  log "Loader disk mounted successfully"
+  [ "${mode}" = "rw" ] && add_rw_holder
+  log "Loader disk mounted successfully (${mode})"
   release_lock
   return 0
 }
@@ -381,14 +507,36 @@ function unmountLoaderDisk() {
         log "Deferred unmount: a newer request moved it to later"
         return 0
       fi
+      # A writer that has not finished yet (a rebuild takes minutes): its
+      # own unmount request sets the next timer.
+      if [ "$(live_rw_holders)" -gt 0 ]; then
+        log "Deferred unmount: still in use for writing, left mounted"
+        return 0
+      fi
       rm -f "${UNMOUNT_AT}"
       ;;
     *)
+      drop_rw_holder
       if [ -f "${MOUNT_STATE}" ]; then
-        sync_loader
+        # The last writer done: read-only until the unmount. Under the lock,
+        # so a writer that mounts at the same moment cannot be remounted
+        # read-only between its remount and its first write.
+        if acquire_lock; then
+          if [ "$(live_rw_holders)" -eq 0 ]; then
+            remount_ro
+          else
+            sync_loader
+          fi
+          release_lock
+        else
+          sync_loader
+        fi
         echo $(( $(date +%s) + UNMOUNT_DELAY )) > "${UNMOUNT_AT}"
-        setsid bash "${SELF}" unmountLoaderDisk --deferred-wait </dev/null >/dev/null 2>&1 &
-        log "Flushed; unmounting in ${UNMOUNT_DELAY}s unless it is used again"
+        # Every inherited descriptor closed, not only 0-2: a CGI that called
+        # this with its answer on another descriptor would otherwise not end
+        # for the web server until this timer did, five minutes later.
+        setsid bash "${SELF}" unmountLoaderDisk --deferred-wait </dev/null >/dev/null 2>&1           3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+        log "Flushed ($(part_mode 1)/$(part_mode 2)/$(part_mode 3)); unmounting in ${UNMOUNT_DELAY}s unless it is used again"
       fi
       return 0
       ;;
@@ -429,6 +577,8 @@ function unmountLoaderDisk() {
     # Run cleanup
     cleanup
     
+    rm -rf "${RW_HOLDERS}" 2>/dev/null
+
     log "Loader disk unmounted successfully"
   else
     log "Loader not mounted (no .mountloader file)"
@@ -457,7 +607,7 @@ case "${1:-}" in
       echo "Loader disk: MOUNTED"
       for i in 1 2 3; do
         if mount | grep -q " /mnt/p${i} "; then
-          echo "  /mnt/p${i}: mounted"
+          echo "  /mnt/p${i}: mounted $(part_mode "${i}")"
         else
           echo "  /mnt/p${i}: NOT mounted (ERROR)"
         fi
@@ -465,12 +615,13 @@ case "${1:-}" in
       if [ -d "${RAMDISK_PATH}" ]; then
         echo "  Ramdisk: mounted"
       fi
+      echo "  Writers: $(live_rw_holders)"
     else
       echo "Loader disk: NOT MOUNTED"
     fi
     ;;
   *)
-    echo "Usage: $0 {mountLoaderDisk|unmountLoaderDisk|status}"
+    echo "Usage: $0 {mountLoaderDisk [ro|rw] [-all]|unmountLoaderDisk [now]|status}"
     exit 1
     ;;
 esac
