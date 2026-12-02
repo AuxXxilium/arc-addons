@@ -63,9 +63,36 @@ LOCK_FILE="/var/run/arc-loaderdisk.lock"
 MAX_RETRY=3
 RETRY_DELAY=2
 
-# Logging function
+# The log and the mount state live in /run, which is RAM: in /var/log and
+# /usr/arc they were writes to DSM's system partition, which is a RAID across
+# the data disks - every mount (opening an Arc Control page that reads the
+# loader) spun sleeping disks up. The old paths are symlinks to these
+# (mountloader's install.sh), so everything that reads them still finds them.
+STATE_DIR="/run/arc-loaderdisk"
+MOUNT_STATE="${STATE_DIR}/mountloader"
+LOG_FILE_RUN="${STATE_DIR}/arc-loaderdisk.log"
+mkdir -p "${STATE_DIR}" 2>/dev/null
+
+# Logging function: the last 2000 lines or so, in RAM.
 log() {
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> /var/log/arc-loaderdisk.log
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "${LOG_FILE_RUN}"
+  if [ "$(wc -l < "${LOG_FILE_RUN}" 2>/dev/null || echo 0)" -gt 4000 ]; then
+    tail -n 2000 "${LOG_FILE_RUN}" > "${LOG_FILE_RUN}.t" 2>/dev/null && mv -f "${LOG_FILE_RUN}.t" "${LOG_FILE_RUN}"
+  fi
+}
+
+# Flush the loader disk's own filesystems, not the whole system: a plain
+# sync also writes out whatever is dirty on DSM's system partition and wakes
+# its disks for it.
+sync_loader() {
+  local m
+  for m in /mnt/p1 /mnt/p2 /mnt/p3; do
+    grep -q " ${m} " /proc/mounts 2>/dev/null || continue
+    # A sync without -f (an old coreutils) still has to happen: losing the
+    # loader's writes is worse than waking a disk.
+    sync -f "${m}" 2>/dev/null || { sync; return 0; }
+  done
+  return 0
 }
 
 # Acquire lock to prevent concurrent execution
@@ -98,7 +125,7 @@ cleanup() {
   log "Running cleanup"
 
   # Sync before unmounting
-  sync
+  sync_loader
 
   # Unmount, then remove the mount point only if it is genuinely empty.
   #
@@ -156,6 +183,8 @@ cleanup() {
 
 function mountLoaderDisk() {
   log "mountLoaderDisk called with args: $*"
+  # In use again: a pending deferred unmount does not happen.
+  rm -f "${UNMOUNT_AT}" 2>/dev/null
   
   # Acquire lock
   if ! acquire_lock; then
@@ -164,7 +193,7 @@ function mountLoaderDisk() {
   fi
   
   # Check if already mounted
-  if [ -f "/usr/arc/.mountloader" ]; then
+  if [ -f "${MOUNT_STATE}" ]; then
     log "Loader already mounted, checking validity..."
     local all_mounted=true
     for i in 1 2 3; do
@@ -181,7 +210,7 @@ function mountLoaderDisk() {
       return 0
     else
       log "Stale mount detected, cleaning up..."
-      rm -f "/usr/arc/.mountloader"
+      rm -f "${MOUNT_STATE}"
     fi
   fi
   
@@ -298,7 +327,6 @@ function mountLoaderDisk() {
 
   # Create mount state file
   log "Creating mount state file"
-  mkdir -p "/usr/arc"
   {
     echo 'export LOADER_DISK="/dev/synoboot"'
     echo 'export LOADER_DISK_PART1="/dev/synoboot1"'
@@ -308,28 +336,63 @@ function mountLoaderDisk() {
       echo 'export ARC_PATH="${RAMDISK_PATH}/opt/arc"'
       echo 'export ARC_MODE="config"'
     fi
-  } > "/usr/arc/.mountloader"
+  } > "${MOUNT_STATE}"
 
-  if [ ! -f "/usr/arc/.mountloader" ]; then
+  if [ ! -f "${MOUNT_STATE}" ]; then
     log "ERROR: Failed to create mount state file"
     cleanup
     release_lock
     return 1
   fi
 
-  chmod a+x "/usr/arc/.mountloader"
-  sync
+  chmod a+x "${MOUNT_STATE}"
   
   # Source the mount state
-  . "/usr/arc/.mountloader"
+  . "${MOUNT_STATE}"
   
   log "Loader disk mounted successfully"
   release_lock
   return 0
 }
 
+# Unmounting waits until the loader disk has been left alone for a while.
+# Arc Control mounts it for every page and request that reads it, and every
+# mount and unmount writes to the boot drive (ext4's superblock, FAT's dirty
+# flag) - thirty in an hour of having the app open. Now an unmount request
+# flushes the loader's filesystems at once and leaves them mounted; the real
+# unmount happens UNMOUNT_DELAY seconds after the last request, and a mount in
+# between finds them still there (cancelling the pending unmount). So an app
+# session is one mount and one unmount. "unmountLoaderDisk now" is the old,
+# immediate unmount.
+UNMOUNT_DELAY=300
+UNMOUNT_AT="${STATE_DIR}/unmount-at"
+SELF="$(readlink -f "${0}" 2>/dev/null || echo "${0}")"
+
 function unmountLoaderDisk() {
-  log "unmountLoaderDisk called"
+  log "unmountLoaderDisk called with args: $*"
+  case "${1:-}" in
+    now) ;;
+    --deferred)
+      # The timer of an earlier request: only if nothing asked since.
+      local at
+      at="$(cat "${UNMOUNT_AT}" 2>/dev/null)"
+      case "${at}" in ''|*[!0-9]*) log "Deferred unmount: cancelled by a newer mount"; return 0 ;; esac
+      if [ "$(date +%s)" -lt "${at}" ]; then
+        log "Deferred unmount: a newer request moved it to later"
+        return 0
+      fi
+      rm -f "${UNMOUNT_AT}"
+      ;;
+    *)
+      if [ -f "${MOUNT_STATE}" ]; then
+        sync_loader
+        echo $(( $(date +%s) + UNMOUNT_DELAY )) > "${UNMOUNT_AT}"
+        setsid bash "${SELF}" unmountLoaderDisk --deferred-wait </dev/null >/dev/null 2>&1 &
+        log "Flushed; unmounting in ${UNMOUNT_DELAY}s unless it is used again"
+      fi
+      return 0
+      ;;
+  esac
   
   # Acquire lock
   if ! acquire_lock; then
@@ -337,7 +400,7 @@ function unmountLoaderDisk() {
     return 1
   fi
   
-  if [ -f "/usr/arc/.mountloader" ]; then
+  if [ -f "${MOUNT_STATE}" ]; then
     log "Unmounting loader disk"
     
     # Clear environment variables
@@ -352,15 +415,15 @@ function unmountLoaderDisk() {
         echo 'export ARC_PATH=""'
         echo 'export ARC_MODE=""'
       fi
-    } > "/usr/arc/.mountloader"
+    } > "${MOUNT_STATE}"
     
-    chmod a+x "/usr/arc/.mountloader"
-    . "/usr/arc/.mountloader" 2>/dev/null || true
-    rm -f "/usr/arc/.mountloader"
+    chmod a+x "${MOUNT_STATE}"
+    . "${MOUNT_STATE}" 2>/dev/null || true
+    rm -f "${MOUNT_STATE}"
     
     # Sync before cleanup
     log "Syncing filesystems"
-    sync
+    sync_loader
     sleep 1
     
     # Run cleanup
@@ -380,11 +443,17 @@ case "${1:-}" in
     mountLoaderDisk "$@"
     ;;
   unmountLoaderDisk)
-    unmountLoaderDisk "$@"
+    shift
+    if [ "${1:-}" = "--deferred-wait" ]; then
+      sleep "${UNMOUNT_DELAY}"
+      unmountLoaderDisk --deferred
+    else
+      unmountLoaderDisk "$@"
+    fi
     ;;
   status)
     # Show mount status
-    if [ -f "/usr/arc/.mountloader" ]; then
+    if [ -f "${MOUNT_STATE}" ]; then
       echo "Loader disk: MOUNTED"
       for i in 1 2 3; do
         if mount | grep -q " /mnt/p${i} "; then

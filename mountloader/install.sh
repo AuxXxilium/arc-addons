@@ -39,11 +39,18 @@ if [ "${1}" = "late" ]; then
   ln -sf mkfs.fat /tmpRoot/usr/sbin/mkfs.msdos
   ln -sf mkfs.fat /tmpRoot/usr/sbin/mkfs.vfat
 
-  rm -f /tmpRoot/usr/arc/.mountloader
+  # arc-loaderdisk.sh keeps its mount state and its log in /run (RAM), so a
+  # mount does not write to DSM's system partition and wake its disks. The
+  # old paths point there, for everything that still reads them.
+  rm -f /tmpRoot/usr/arc/.mountloader /tmpRoot/var/log/arc-loaderdisk.log
+  mkdir -p /tmpRoot/usr/arc /tmpRoot/var/log
+  ln -sf /run/arc-loaderdisk/mountloader /tmpRoot/usr/arc/.mountloader
+  ln -sf /run/arc-loaderdisk/arc-loaderdisk.log /tmpRoot/var/log/arc-loaderdisk.log
 elif [ "${1}" = "uninstall" ]; then
   echo "Uninstalling addon mountloader - ${1}"
 
   rm -rf "/tmpRoot/usr/mountloader"
   rm -f "/tmpRoot/usr/bin/arc-loaderdisk.sh"
   rm -f "/tmpRoot/usr/bin/arcsu"
+  rm -f /tmpRoot/usr/arc/.mountloader /tmpRoot/var/log/arc-loaderdisk.log
 fi
