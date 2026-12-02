@@ -19,9 +19,9 @@ Description=Enable CPU Freq scaling
 After=multi-user.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
-Restart=no
+Type=simple
+Restart=on-failure
+RestartSec=30
 ExecStart=/usr/sbin/scaling.sh
 
 [Install]
