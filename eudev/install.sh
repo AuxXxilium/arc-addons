@@ -186,6 +186,13 @@ elif [ "${1}" = "modules" ]; then
       [ -d /usr/lib/modules/update ] && mv -f /usr/lib/modules/update/* /usr/lib/modules/ 2>/dev/null
       [ "${I915_WANTED}" = true ] || _rm_ko ${I915_ONLY}
       [ "${AMD_WANTED}" = true ] || _rm_ko ${AMD_ONLY}
+    elif [ -n "$(_gpu_ids 10de)" ]; then
+      # An NVIDIA card: its driver (a package, not the pack) needs the DRM
+      # core - nvidia.ko links drm_gem_object_free & co. Without it in DSM's
+      # tree, DSM's udev loads nvidia.ko at boot by its PCI alias and gets
+      # "Unknown symbol drm_gem_object_free", before the package's own start.
+      echo "eudev: NVIDIA GPU present, keeping the DRM core for its driver"
+      _rm_ko ${I915_ONLY} ${AMD_ONLY}
     else
       _rm_ko ${I915_ONLY} ${AMD_ONLY} ${DRM_CORE}
     fi
@@ -329,9 +336,41 @@ elif [ "${1}" = "late" ]; then
 
   if [ "${BAKOK}" = true ] && { [ -z "${STAMP}" ] || [ "${STAMP}" = "${DSMBUILD}" ]; }; then
     echo "eudev: DSM's modules from the backup (${DSMBUILD})"
+    # Modules a package put into DSM's tree since the backup (a GPU driver
+    # package installs its nvidia*.ko there, and replaces them on an update)
+    # stay: a .ko that is neither ours from the last boot (modules.added)
+    # nor DSM's own as in the backup is saved, put back after the restore,
+    # and the backup taken again with it. Only with a modules.added to tell
+    # ours apart - without one, every copy of ours would look foreign.
+    KEEP=/tmp/eudev.keep
+    rm -rf "${KEEP}" /tmp/eudev.bak
+    if [ -s "${MODADDED}" ]; then
+      mkdir -p "${KEEP}" /tmp/eudev.bak
+      tar -zxf "${MODBAK}" -C /tmp/eudev.bak 2>/dev/null || true
+      (cd "${MODDIR}" 2>/dev/null && find . -type f -name '*.ko' | sed 's|^\./||') | while read -r F; do
+        SUM="$("${MD5SUM}" "${MODDIR}/${F}" 2>/dev/null | cut -d' ' -f1)"
+        [ -n "${SUM}" ] || continue
+        grep -qxF "${SUM} ${F}" "${MODADDED}" && continue
+        [ -f "/tmp/eudev.bak/${F}" ] && [ "$("${MD5SUM}" "/tmp/eudev.bak/${F}" 2>/dev/null | cut -d' ' -f1)" = "${SUM}" ] && continue
+        echo "eudev: keeping ${F}, added to DSM's modules since the backup"
+        mkdir -p "${KEEP}/$(dirname "${F}")"
+        cp -p "${MODDIR}/${F}" "${KEEP}/${F}"
+      done
+      rm -rf /tmp/eudev.bak
+    fi
     /tmpRoot/usr/bin/rm -rf "${MODDIR}" 2>/dev/null || true
     mkdir -p "${MODDIR}"
     tar -zxf "${MODBAK}" -C "${MODDIR}" 2>/dev/null || true
+    if [ -d "${KEEP}" ] && [ -n "$(ls -A "${KEEP}" 2>/dev/null)" ]; then
+      /tmpRoot/usr/bin/cp -rpf "${KEEP}/." "${MODDIR}/" 2>/dev/null || true
+      if tar -zcf "${MODBAK}.new" -C "${MODDIR}" . 2>/dev/null && tar -tzf "${MODBAK}.new" >/dev/null 2>&1; then
+        mv -f "${MODBAK}.new" "${MODBAK}"
+        echo "eudev: backup taken again with them"
+      else
+        /tmpRoot/usr/bin/rm -f "${MODBAK}.new" 2>/dev/null || true
+      fi
+    fi
+    rm -rf "${KEEP}"
     echo "${DSMBUILD}" >"${MODSTAMP}"
   else
     if [ "${BAKOK}" = true ]; then
