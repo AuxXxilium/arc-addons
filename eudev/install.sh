@@ -281,14 +281,38 @@ elif [ "${1}" = "late" ]; then
   _link_kmod /tmpRoot
   [ ! -f "/tmpRoot/usr/bin/eject" ] && cp -vpf /usr/bin/eject /tmpRoot/usr/bin/eject
 
+  # Every module of the pack goes to DSM, on DSM's kernel and on a custom one
+  # alike, on every boot - over a clean copy of DSM's own tree: the backup of
+  # it is restored first, so what an earlier loader put there never stays, and
+  # a loader without a module takes it away again. No list picks the modules
+  # any more: the pack is what arc built for this kernel (the GPU check of the
+  # modules stage has already taken out what this machine cannot use).
+  #
+  #   modules.<platform>-<productver>.tgz  DSM's own tree, taken once
+  #   /usr/arc/modules.stamp                the DSM build it was taken from
+  #   /usr/arc/modules.added                md5 and path of every file copied
+  #
+  # A DSM update replaces DSM's own modules, so a backup from the build before
+  # would put the old ones back: a new build takes a new backup instead. The
+  # tree it is taken from still holds ours from the last boot; every file that
+  # is still byte for byte what we copied comes out first (DSM's own from the
+  # old backup, ours deleted), so the new backup is DSM's alone again.
   echo "copy modules"
   export LD_LIBRARY_PATH=/tmpRoot/usr/bin:/tmpRoot/usr/lib
   isChange=false
-  SKIPOVERLAY=false
   # Copy firmware files
   /tmpRoot/usr/bin/cp -rnf /usr/lib/firmware/* /tmpRoot/usr/lib/firmware/
   MODBAK="/tmpRoot/usr/lib/modules.${PLATFORM}-${PRODUCTVER}.tgz"
   MODDIR="/tmpRoot/usr/lib/modules"
+  MODSTAMP="/tmpRoot/usr/arc/modules.stamp"
+  MODADDED="/tmpRoot/usr/arc/modules.added"
+  mkdir -p /tmpRoot/usr/arc
+  MD5SUM="$(command -v md5sum 2>/dev/null || echo /tmpRoot/usr/bin/md5sum)"
+  DSMBUILD="$(
+    buildnumber="" smallfixnumber=""
+    . /tmpRoot/etc.defaults/VERSION 2>/dev/null
+    echo "${buildnumber}-${smallfixnumber:-0}"
+  )"
 
   # Remove stale backups from other platform/productver combos (old dirs and old tgz alike)
   for STALE in /tmpRoot/usr/lib/modules.*; do
@@ -297,68 +321,67 @@ elif [ "${1}" = "late" ]; then
     /tmpRoot/usr/bin/rm -rf "${STALE}" 2>/dev/null || true
   done
 
-  if grep -q 'AuxXxilium@Xpenology' /proc/version 2>/dev/null; then
-    if [ -f "${MODBAK}" ] && tar -tzf "${MODBAK}" >/dev/null 2>&1; then
-      echo "Custom Kernel - restore stock modules from backup."
-      /tmpRoot/usr/bin/rm -rf "${MODDIR}" 2>/dev/null || true
-      mkdir -p "${MODDIR}"
-      tar -zxf "${MODBAK}" -C "${MODDIR}" 2>/dev/null || true
-    else
-      # A backup that exists but does not list is truncated or corrupt - drop it and take a
-      # fresh one. Restoring from it would wipe MODDIR and leave nothing bootable behind.
-      [ -f "${MODBAK}" ] && echo "Custom Kernel - backup is unreadable, discarding it."
-      /tmpRoot/usr/bin/rm -f "${MODBAK}" 2>/dev/null || true
-      echo "Custom Kernel - backup stock modules."
-      if ! tar -zcf "${MODBAK}" -C "${MODDIR}" . 2>/dev/null || ! tar -tzf "${MODBAK}" >/dev/null 2>&1; then
-        # Without a good backup the overlay below is a one-way trip: the official-kernel boot
-        # would have nothing to restore and would keep running custom modules. Skip it.
-        echo "eudev: WARNING - module backup failed, skipping custom module overlay."
-        /tmpRoot/usr/bin/rm -f "${MODBAK}" 2>/dev/null || true
-        isChange=false
-        SKIPOVERLAY=true
-      fi
-    fi
-    # DSM's own tree as it is now (restored or still stock), before ours goes over it
-    _save_dsm_order "${MODDIR}"
-    if [ "${SKIPOVERLAY}" != true ]; then
-      /tmpRoot/usr/bin/cp -rpf /usr/lib/modules/* "${MODDIR}" 2>/dev/null || true
-      isChange=true
-    fi
+  BAKOK=false
+  [ -f "${MODBAK}" ] && tar -tzf "${MODBAK}" >/dev/null 2>&1 && BAKOK=true
+  # No stamp is a backup from before the stamp: it was taken the same way and
+  # is trusted once, then stamped.
+  STAMP="$(cat "${MODSTAMP}" 2>/dev/null)"
+
+  if [ "${BAKOK}" = true ] && { [ -z "${STAMP}" ] || [ "${STAMP}" = "${DSMBUILD}" ]; }; then
+    echo "eudev: DSM's modules from the backup (${DSMBUILD})"
+    /tmpRoot/usr/bin/rm -rf "${MODDIR}" 2>/dev/null || true
+    mkdir -p "${MODDIR}"
+    tar -zxf "${MODBAK}" -C "${MODDIR}" 2>/dev/null || true
+    echo "${DSMBUILD}" >"${MODSTAMP}"
   else
-    if [ -f "${MODBAK}" ] && tar -tzf "${MODBAK}" >/dev/null 2>&1; then
-      echo "Official Kernel - restore modules from backup."
-      /tmpRoot/usr/bin/rm -rf "${MODDIR}" 2>/dev/null || true
-      mkdir -p "${MODDIR}"
-      tar -zxf "${MODBAK}" -C "${MODDIR}" 2>/dev/null || true
-      /tmpRoot/usr/bin/rm -f "${MODBAK}" 2>/dev/null || true
+    if [ "${BAKOK}" = true ]; then
+      echo "eudev: DSM was updated (${STAMP} -> ${DSMBUILD}), a new backup of its modules"
     elif [ -f "${MODBAK}" ]; then
-      # Corrupt backup: leave MODDIR alone. It still holds the custom modules from the last
-      # boot, which is wrong but bootable - wiping it for a failed extract would not be.
-      echo "eudev: WARNING - module backup is unreadable, keeping modules as-is."
-      /tmpRoot/usr/bin/rm -f "${MODBAK}" 2>/dev/null || true
+      echo "eudev: the backup of DSM's modules is unreadable, a new one"
+    else
+      echo "eudev: a backup of DSM's modules (${DSMBUILD})"
     fi
+    # Ours from the last boot out of the tree, as far as DSM left them alone.
+    if [ -s "${MODADDED}" ]; then
+      [ "${BAKOK}" = true ] && tar -tzf "${MODBAK}" 2>/dev/null | sed 's|^\./||' >/tmp/eudev.bak.list
+      while read -r SUM F; do
+        [ -n "${F}" ] && [ -f "${MODDIR}/${F}" ] || continue
+        [ "$("${MD5SUM}" "${MODDIR}/${F}" 2>/dev/null | cut -d' ' -f1)" = "${SUM}" ] || continue
+        if [ "${BAKOK}" = true ] && grep -qxF "${F}" /tmp/eudev.bak.list 2>/dev/null; then
+          tar -zxf "${MODBAK}" -C "${MODDIR}" "./${F}" 2>/dev/null || tar -zxf "${MODBAK}" -C "${MODDIR}" "${F}" 2>/dev/null || true
+        else
+          /tmpRoot/usr/bin/rm -f "${MODDIR}/${F}" 2>/dev/null || true
+        fi
+      done <"${MODADDED}"
+      rm -f /tmp/eudev.bak.list
+    fi
+    /tmpRoot/usr/bin/rm -f "${MODBAK}" "${MODSTAMP}" 2>/dev/null || true
+    if tar -zcf "${MODBAK}" -C "${MODDIR}" . 2>/dev/null && tar -tzf "${MODBAK}" >/dev/null 2>&1; then
+      echo "${DSMBUILD}" >"${MODSTAMP}"
+      BAKOK=true
+    else
+      # Without a good backup the copy below would be a one-way trip: the next
+      # boot could not take it back. DSM keeps its own modules this time.
+      echo "eudev: WARNING - module backup failed, DSM keeps its own modules"
+      /tmpRoot/usr/bin/rm -f "${MODBAK}" 2>/dev/null || true
+      BAKOK=false
+    fi
+  fi
+
+  if [ "${BAKOK}" = true ]; then
+    # DSM's own tree as it is now, before ours goes over it
     _save_dsm_order "${MODDIR}"
-    for L in $(grep -v '^\s*$\|^\s*#' /addons/modulelist 2>/dev/null | awk 'NF==2 {print $1"###"$2}'); do
-      O="${L%%###*}"
-      M="${L##*###}"
-      [ -z "${M}" ] || [ ! -f "/usr/lib/modules/${M}" ] && continue
-      case "${O}" in
-        [Ff]*) /tmpRoot/usr/bin/cp -vrf "/usr/lib/modules/${M}" "${MODDIR}/" 2>/dev/null || true ;;
-        *)     /tmpRoot/usr/bin/cp -vrn "/usr/lib/modules/${M}" "${MODDIR}/" 2>/dev/null || true ;;
-      esac
-      isChange=true
-    done
+    /tmpRoot/usr/bin/cp -rpf /usr/lib/modules/* "${MODDIR}" 2>/dev/null || true
+    (cd /usr/lib/modules && find . -type f | sed 's|^\./||') | while read -r F; do
+      [ -f "${MODDIR}/${F}" ] && echo "$("${MD5SUM}" "${MODDIR}/${F}" | cut -d' ' -f1) ${F}"
+    done >"${MODADDED}"
+    echo "eudev: $(grep -c '\.ko$' "${MODADDED}") modules of the pack copied to DSM"
+    isChange=true
   fi
 
   if [ -f "${MODDIR}/pgdrv.ko" ]; then
     echo "eudev: Removing pgdrv.ko (Realtek PG tool) - conflicts with the r81xx NIC drivers"
     /tmpRoot/usr/bin/rm -f "${MODDIR}/pgdrv.ko" 2>/dev/null || true
-    isChange=true
-  fi
-
-  if [ -f /usr/lib/modules/sg.ko ] && [ ! -f "${MODDIR}/sg.ko" ]; then
-    echo "eudev: Adding sg.ko (SCSI generic - needed by IronWolf Health Management)"
-    /tmpRoot/usr/bin/cp -vpf /usr/lib/modules/sg.ko "${MODDIR}/" 2>/dev/null || true
     isChange=true
   fi
 
