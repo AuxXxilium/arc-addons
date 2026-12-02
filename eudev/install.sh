@@ -372,7 +372,13 @@ elif [ "${1}" = "late" ]; then
     # DSM's own tree as it is now, before ours goes over it
     _save_dsm_order "${MODDIR}"
     /tmpRoot/usr/bin/cp -rpf /usr/lib/modules/* "${MODDIR}" 2>/dev/null || true
-    (cd /usr/lib/modules && find . -type f | sed 's|^\./||') | while read -r F; do
+    # Not redpill: it is loaded from the ramdisk and hides itself, and DSM
+    # never loads it again. In DSM's tree its shim exports (intel_auxiliary_*
+    # on 5.10) would make depmod name it, not intel_auxiliary, as what i40e,
+    # ice and iavf need - and modprobe there cannot use a hidden module, so
+    # those NICs would not load at all.
+    /tmpRoot/usr/bin/rm -f "${MODDIR}/redpill.ko" 2>/dev/null || true
+    (cd /usr/lib/modules && find . -type f ! -name redpill.ko | sed 's|^\./||') | while read -r F; do
       [ -f "${MODDIR}/${F}" ] && echo "$("${MD5SUM}" "${MODDIR}/${F}" | cut -d' ' -f1) ${F}"
     done >"${MODADDED}"
     echo "eudev: $(grep -c '\.ko$' "${MODADDED}") modules of the pack copied to DSM"
