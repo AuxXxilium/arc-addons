@@ -71,6 +71,13 @@ _merge_order() {
   mv -f "${1}/modules.order.new" "${1}/modules.order"
 }
 
+# "md5 path" of every file under directory $1, path relative to it.
+_list_md5() {
+  (cd "${1}" && find . -type f | sed 's|^\./||') | while read -r _F; do
+    echo "$("${MD5SUM}" "${1}/${_F}" | cut -d' ' -f1) ${_F}"
+  done
+}
+
 # Delete the named modules from the module root.
 _rm_ko() {
   for _M in "$@"; do
@@ -298,6 +305,7 @@ elif [ "${1}" = "late" ]; then
   #   modules.<platform>-<productver>.tgz  DSM's own tree, taken once
   #   /usr/arc/modules.stamp                the DSM build it was taken from
   #   /usr/arc/modules.added                md5 and path of every file copied
+  #   /usr/arc/modules.kept                 md5 and path of a package's modules
   #
   # A DSM update replaces DSM's own modules, so a backup from the build before
   # would put the old ones back: a new build takes a new backup instead. The
@@ -313,6 +321,7 @@ elif [ "${1}" = "late" ]; then
   MODDIR="/tmpRoot/usr/lib/modules"
   MODSTAMP="/tmpRoot/usr/arc/modules.stamp"
   MODADDED="/tmpRoot/usr/arc/modules.added"
+  MODKEPT="/tmpRoot/usr/arc/modules.kept"
   mkdir -p /tmpRoot/usr/arc
   MD5SUM="$(command -v md5sum 2>/dev/null || echo /tmpRoot/usr/bin/md5sum)"
   DSMBUILD="$(
@@ -336,12 +345,13 @@ elif [ "${1}" = "late" ]; then
 
   if [ "${BAKOK}" = true ] && { [ -z "${STAMP}" ] || [ "${STAMP}" = "${DSMBUILD}" ]; }; then
     echo "eudev: DSM's modules from the backup (${DSMBUILD})"
-    # Modules a package put into DSM's tree since the backup (a GPU driver
-    # package installs its nvidia*.ko there, and replaces them on an update)
-    # stay: a .ko that is neither ours from the last boot (modules.added)
-    # nor DSM's own as in the backup is saved, put back after the restore,
-    # and the backup taken again with it. Only with a modules.added to tell
-    # ours apart - without one, every copy of ours would look foreign.
+    # Modules a package put into DSM's tree (a GPU driver package installs
+    # its nvidia*.ko there, and replaces them on an update) stay: a .ko that
+    # is neither ours from the last boot (modules.added) nor DSM's own as in
+    # the backup is saved and put back after the restore. Found again on every
+    # boot and never written into the backup, so a package that removes its
+    # module on uninstall removes it for good. Only with a modules.added to
+    # tell ours apart - without one, every copy of ours would look foreign.
     KEEP=/tmp/eudev.keep
     rm -rf "${KEEP}" /tmp/eudev.bak
     if [ -s "${MODADDED}" ]; then
@@ -361,14 +371,10 @@ elif [ "${1}" = "late" ]; then
     /tmpRoot/usr/bin/rm -rf "${MODDIR}" 2>/dev/null || true
     mkdir -p "${MODDIR}"
     tar -zxf "${MODBAK}" -C "${MODDIR}" 2>/dev/null || true
+    : >"${MODKEPT}"
     if [ -d "${KEEP}" ] && [ -n "$(ls -A "${KEEP}" 2>/dev/null)" ]; then
       /tmpRoot/usr/bin/cp -rpf "${KEEP}/." "${MODDIR}/" 2>/dev/null || true
-      if tar -zcf "${MODBAK}.new" -C "${MODDIR}" . 2>/dev/null && tar -tzf "${MODBAK}.new" >/dev/null 2>&1; then
-        mv -f "${MODBAK}.new" "${MODBAK}"
-        echo "eudev: backup taken again with them"
-      else
-        /tmpRoot/usr/bin/rm -f "${MODBAK}.new" 2>/dev/null || true
-      fi
+      _list_md5 "${KEEP}" >"${MODKEPT}"
     fi
     rm -rf "${KEEP}"
     echo "${DSMBUILD}" >"${MODSTAMP}"
@@ -394,8 +400,29 @@ elif [ "${1}" = "late" ]; then
       done <"${MODADDED}"
       rm -f /tmp/eudev.bak.list
     fi
+    # A package's modules from the last boot (modules.kept) stay out of the
+    # new backup too, as far as DSM left them alone: moved aside while it is
+    # taken, then put back.
+    KEEP=/tmp/eudev.keep
+    rm -rf "${KEEP}"; mkdir -p "${KEEP}"
+    if [ -s "${MODKEPT}" ]; then
+      while read -r SUM F; do
+        [ -n "${F}" ] && [ -f "${MODDIR}/${F}" ] || continue
+        [ "$("${MD5SUM}" "${MODDIR}/${F}" 2>/dev/null | cut -d' ' -f1)" = "${SUM}" ] || continue
+        mkdir -p "${KEEP}/$(dirname "${F}")"
+        mv -f "${MODDIR}/${F}" "${KEEP}/${F}"
+      done <"${MODKEPT}"
+    fi
     /tmpRoot/usr/bin/rm -f "${MODBAK}" "${MODSTAMP}" 2>/dev/null || true
-    if tar -zcf "${MODBAK}" -C "${MODDIR}" . 2>/dev/null && tar -tzf "${MODBAK}" >/dev/null 2>&1; then
+    BAKTAKEN=false
+    tar -zcf "${MODBAK}" -C "${MODDIR}" . 2>/dev/null && tar -tzf "${MODBAK}" >/dev/null 2>&1 && BAKTAKEN=true
+    : >"${MODKEPT}"
+    if [ -n "$(ls -A "${KEEP}" 2>/dev/null)" ]; then
+      /tmpRoot/usr/bin/cp -rpf "${KEEP}/." "${MODDIR}/" 2>/dev/null || true
+      _list_md5 "${KEEP}" >"${MODKEPT}"
+    fi
+    rm -rf "${KEEP}"
+    if [ "${BAKTAKEN}" = true ]; then
       echo "${DSMBUILD}" >"${MODSTAMP}"
       BAKOK=true
     else
