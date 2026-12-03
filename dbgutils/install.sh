@@ -6,8 +6,31 @@
 # See /LICENSE for more information.
 #
 
+# The logs hold one boot: they are cleared by the first stage of each DSM boot
+# that reaches the loader disk, whichever way DSM was started (the loader's
+# boot, directboot, a kexec), so they are what the loader's config mode greps
+# after that boot. Which stage that is varies - early mostly runs before the
+# loader disk is there - so the kernel's boot id tells a new boot: it stays the
+# same from the ramdisk to the system and changes at every boot. Without one,
+# what is older than three days goes, as before.
 cleanlogs() {
-  find "${1}" -mindepth 1 -maxdepth 1 -mtime +3 -exec rm -rf {} + 2>/dev/null || true
+  local id
+  id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+  if [ -z "${id}" ]; then
+    find "${1}" -mindepth 1 -maxdepth 1 -mtime +3 -exec rm -rf {} + 2>/dev/null || true
+    return 0
+  fi
+  [ "$(cat "${1}/.boot_id" 2>/dev/null)" = "${id}" ] && return 0
+  rm -rf "${1}" 2>/dev/null || true
+  mkdir -p "${1}"
+  echo "${id}" >"${1}/.boot_id"
+}
+
+# At most the last 2 MB of a log, so no log can fill p1: the loader's 50 MB
+# partition, which also holds GRUB and has to have room for its updates.
+copylog() {
+  [ -f "${1}" ] || return 0
+  tail -c 2097152 "${1}" >"${2}" 2>/dev/null || true
 }
 
 getlog() {
@@ -59,13 +82,15 @@ getlog() {
   [ -f "/addons/addons.sh" ] && cp -pf "/addons/addons.sh" "${DEST_PATH}/addons.sh" || true
   [ -f "/addons/model.dts" ] && cp -pf "/addons/model.dts" "${DEST_PATH}/model.dts" || true
 
-  [ -f "/var/log/messages" ] && cp -pf "/var/log/messages" "${DEST_PATH}/messages" || true
-  [ -f "/var/log/linuxrc.syno.log" ] && cp -pf "/var/log/linuxrc.syno.log" "${DEST_PATH}/linuxrc.syno.log" || true
-  [ -f "/tmp/installer_sh.log" ] && cp -pf "/tmp/installer_sh.log" "${DEST_PATH}/installer_sh.log" || true
+  copylog "/var/log/messages" "${DEST_PATH}/messages"
+  copylog "/var/log/linuxrc.syno.log" "${DEST_PATH}/linuxrc.syno.log"
+  copylog "/tmp/installer_sh.log" "${DEST_PATH}/installer_sh.log"
 
   sync
-  umount "${LOADER_DISK_PART1}" 2>/dev/null
-  rm -rf "${WORK_PATH}"
+  # Only the empty mount point goes: with an unmount that failed, rm -rf
+  # would have emptied the loader's first partition.
+  umount "${WORK_PATH}" 2>/dev/null || umount "${LOADER_DISK_PART1}" 2>/dev/null
+  rmdir "${WORK_PATH}" 2>/dev/null || true
 
   echo 0 >/proc/sys/kernel/syno_install_flag 2>/dev/null
 }
