@@ -78,6 +78,11 @@ if [ "${1}" = "late" ]; then
   # T2: -273)" every minute or two. The limits are unset (0 K), not exceeded;
   # a real warning, with real limits, still gets through.
   addblocklog "T1: -273, T2: -273"
+  # scemd on platforms without the device-tree LED node (SA6400): every LED
+  # switch logs both lines to /var/log/scemd.log on md0, also while the disks
+  # sleep -- that write wakes them again.
+  addblocklog "Fail to get fdt property of led_type"
+  addblocklog "Enable power & phy LED"
 
   # syno-dump-core
   SH_FILE="/tmpRoot/usr/syno/sbin/syno-dump-core.sh"
