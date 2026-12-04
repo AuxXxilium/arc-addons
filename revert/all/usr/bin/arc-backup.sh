@@ -55,6 +55,10 @@ _line() { sed -n "${1}p" "${TAG}" 2>/dev/null; }
 
 _valid() {
   [ -f "${BAK}" ] || return 1
+  # An empty backup of a file that is not empty is no copy of it: a
+  # smartctl.bak of 0 bytes, taken in 2022 and without a tag, stood as DSM's
+  # smartctl ever since, so every smartctl call ran nothing (2026-12-04).
+  [ -s "${BAK}" ] || [ ! -s "${FILE}" ] || return 1
   [ -f "${TAG}" ] || return 0
   [ -z "${DSM}" ] && return 0
   [ "$(_line 1)" = "${DSM}" ] && return 0
@@ -78,7 +82,11 @@ take)
     rm -f "${BAK}" "${TAG}"
     exit 1
   fi
-  [ -f "${BAK}" ] && echo "arc-backup: ${BAK} is from DSM $(_line 1), not ${DSM} - backing up ${FILE} again"
+  if [ -f "${BAK}" ] && [ ! -s "${BAK}" ]; then
+    echo "arc-backup: ${BAK} is empty - backing up ${FILE} again"
+  elif [ -f "${BAK}" ]; then
+    echo "arc-backup: ${BAK} is from DSM $(_line 1), not ${DSM} - backing up ${FILE} again"
+  fi
   cp -pf "${FILE}" "${BAK}" && printf '%s\n\n' "${DSM}" >"${TAG}"
   ;;
 seal)
@@ -92,6 +100,9 @@ seal)
 restore)
   if _valid; then
     mv -f "${BAK}" "${FILE}"
+  elif [ -f "${BAK}" ] && [ ! -s "${BAK}" ]; then
+    echo "arc-backup: not restoring ${BAK} - it is empty"
+    rm -f "${BAK}"
   elif [ -f "${BAK}" ]; then
     echo "arc-backup: not restoring ${BAK} - it is from DSM $(_line 1), and ${FILE} is ${DSM}'s own"
     rm -f "${BAK}"

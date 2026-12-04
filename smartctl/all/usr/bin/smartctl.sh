@@ -27,6 +27,13 @@ for argv in "$@"; do
   case "${argv}" in --nocheck=*) NOCHECK=("${argv}") ;; esac
   argp="${argv}"
 done
+# DSM's own smartctl, which install.sh keeps as smartctl.bak. Empty or gone,
+# there is nothing to run: said so, rather than bash's "smartctl.bak: Success"
+# for exec of an empty file.
+if [ ! -s /usr/bin/smartctl.bak ]; then
+  echo "smartctl: DSM's smartctl is missing (/usr/bin/smartctl.bak is empty or gone); a DSM update or reinstall brings it back" >&2
+  exit 127
+fi
 [ "${NEED}" = "true" ] || exec /usr/bin/smartctl.bak "$@"
 
 TYPE=ata
