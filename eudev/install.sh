@@ -246,6 +246,23 @@ elif [ "${1}" = "modules" ]; then
   udevadm settle --timeout=60 || echo "udevadm settle after 60s failed"
   /usr/bin/killall udevd 2>/dev/null || true
 
+  # With udevd gone, a device that turns up later still gets its driver: the
+  # kernel runs its uevent helper for every event, and this one does what
+  # 80-drivers.rules does (kmod load $MODALIAS, blacklist honoured). A USB NIC
+  # behind a slow hub needs it: a Legion Go's dock enumerates its 8153 at 7 s,
+  # after the sweep below. It holds until the late stage, which clears it
+  # before DSM takes over; a junior keeps it, so a device plugged in there is
+  # served as well.
+  if [ -e /proc/sys/kernel/hotplug ]; then
+    cat >/usr/sbin/arc-hotplug <<'EOF'
+#!/bin/sh
+[ "${ACTION}" = "add" ] && [ -n "${MODALIAS}" ] && /usr/sbin/modprobe -b -q "${MODALIAS}" </dev/null >/dev/null 2>&1
+exit 0
+EOF
+    chmod 755 /usr/sbin/arc-hotplug
+    echo /usr/sbin/arc-hotplug >/proc/sys/kernel/hotplug
+  fi
+
   /usr/sbin/modprobe pcspeaker || true
   /usr/sbin/modprobe pcspkr || true
 
@@ -292,6 +309,8 @@ elif [ "${1}" = "modules" ]; then
 
 elif [ "${1}" = "late" ]; then
   echo "Installing addon eudev - ${1}"
+  # The modules stage's uevent helper lives in this ramdisk only.
+  [ -e /proc/sys/kernel/hotplug ] && printf '\000\000\000\000' >/proc/sys/kernel/hotplug
   _link_kmod /tmpRoot
   [ ! -f "/tmpRoot/usr/bin/eject" ] && cp -vpf /usr/bin/eject /tmpRoot/usr/bin/eject
 
