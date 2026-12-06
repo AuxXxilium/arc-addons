@@ -104,10 +104,12 @@ for TOOL in depmod lsmod modprobe modinfo; do
 done
 
 # Build eudev. Both sources are pinned like util-linux and kmod above: eudev
-# 3.3 renamed hwdb/ to hwdb.d/ (the copy below failed on master, 2026-12-06),
-# and 3.2.14 is the udevd the packages carry and DSM was tested with.
+# 3.3 renamed hwdb/ to hwdb.d/ (the copy below failed on master, 2026-12-06).
+# v3.2.15 is the last release with hwdb/ and holds everything the packages
+# up to 26.12.04 carried (eudev master of 2026-09-25, 9e738e6c, past 3.2.14),
+# e.g. 60-persistent-storage-mtd.rules and the dmi_memory_id buffer fix.
 git clone -c http.sslVerify=false --single-branch --depth 1 --branch v262.2 https://github.com/systemd/systemd.git /tmp/systemd
-git clone -c http.sslVerify=false --single-branch --branch v3.2.14 https://github.com/eudev-project/eudev.git /tmp/eudev
+git clone -c http.sslVerify=false --single-branch --branch v3.2.15 https://github.com/eudev-project/eudev.git /tmp/eudev
 cd /tmp/eudev
 
 cp -vf /tmp/systemd/hwdb.d/*.ids /tmp/systemd/hwdb.d/*.hwdb hwdb/
