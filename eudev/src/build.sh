@@ -103,13 +103,20 @@ for TOOL in depmod lsmod modprobe modinfo; do
   ln -sf ../bin/kmod "${OUT}/usr/sbin/${TOOL}"
 done
 
-# Build eudev. Both sources are pinned like util-linux and kmod above: eudev
-# 3.3 renamed hwdb/ to hwdb.d/ (the copy below failed on master, 2026-12-06).
-# v3.2.15 is the last release with hwdb/ and holds everything the packages
-# up to 26.12.04 carried (eudev master of 2026-09-25, 9e738e6c, past 3.2.14),
-# e.g. 60-persistent-storage-mtd.rules and the dmi_memory_id buffer fix.
-git clone -c http.sslVerify=false --single-branch --depth 1 --branch v262.2 https://github.com/systemd/systemd.git /tmp/systemd
-git clone -c http.sslVerify=false --single-branch --branch v3.2.15 https://github.com/eudev-project/eudev.git /tmp/eudev
+# Build eudev. Both sources are pinned to the commits the packages up to
+# 26.12.04 were built from (eudev master and systemd main of 2026-09-25).
+# Not a newer eudev: 3.3 renamed hwdb/ to hwdb.d/, and from 3.2.15 on the
+# stock rules call "kmod load" without a module and put GPU render nodes in
+# group "render". install.sh copies these rules into DSM, whose udev 219
+# needs the module name and has no render group.
+# Not v3.2.14 either: it lacks 60-persistent-storage-mtd.rules and later fixes.
+fetch_commit() {
+  git init -q "${2}"
+  git -C "${2}" -c http.sslVerify=false fetch -q --depth 1 "${1}" "${3}"
+  git -C "${2}" checkout -q FETCH_HEAD
+}
+fetch_commit https://github.com/systemd/systemd.git /tmp/systemd a446e8ff2ccb76a8719cb5f06a7fcf785dc116e2
+fetch_commit https://github.com/eudev-project/eudev.git /tmp/eudev 9e738e6cf48b97f9dd7c915e2c3a46f4062319e8
 cd /tmp/eudev
 
 cp -vf /tmp/systemd/hwdb.d/*.ids /tmp/systemd/hwdb.d/*.hwdb hwdb/
