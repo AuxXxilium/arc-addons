@@ -103,9 +103,11 @@ for TOOL in depmod lsmod modprobe modinfo; do
   ln -sf ../bin/kmod "${OUT}/usr/sbin/${TOOL}"
 done
 
-# Build eudev
-git clone -c http.sslVerify=false --single-branch https://github.com/systemd/systemd.git /tmp/systemd
-git clone -c http.sslVerify=false --single-branch --branch master https://github.com/eudev-project/eudev.git /tmp/eudev
+# Build eudev. Both sources are pinned like util-linux and kmod above: eudev
+# 3.3 renamed hwdb/ to hwdb.d/ (the copy below failed on master, 2026-12-06),
+# and 3.2.14 is the udevd the packages carry and DSM was tested with.
+git clone -c http.sslVerify=false --single-branch --depth 1 --branch v262.2 https://github.com/systemd/systemd.git /tmp/systemd
+git clone -c http.sslVerify=false --single-branch --branch v3.2.14 https://github.com/eudev-project/eudev.git /tmp/eudev
 cd /tmp/eudev
 
 cp -vf /tmp/systemd/hwdb.d/*.ids /tmp/systemd/hwdb.d/*.hwdb hwdb/
