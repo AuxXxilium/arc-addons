@@ -68,46 +68,27 @@ want_governor() {
 }
 CMDLINE_GOVERNOR="${GOVERNOR}"
 
-# Set at start, checked every 10s for the first minute (acpi-cpufreq is a
-# module in DSM and can register after this service starts), then every 30s
-# for as long as the system runs: DSM's scemd switches the governor to
-# performance or powersave on its own, at some event after boot, and the
-# choice was lost until the next reboot. Reading sysfs touches no disk.
-ok=0
-for t in 0 10 20 30 40 50 60; do
+# Set at start, then checked every 10s for two minutes: acpi-cpufreq is a
+# module in DSM and can register after this service starts, and DSM's scemd
+# switches the governor to performance or powersave on its own early after
+# boot. It does not switch it again later, so after two minutes this ends
+# (exit 0: Restart=on-failure does not start it again). Reading sysfs
+# touches no disk.
+for t in $(seq 0 10 120); do
   [ "${t}" -gt 0 ] && sleep 10
   GOVERNOR="$(want_governor)"
-  if all_cpus_set; then
-    ok=$((ok + 1))
-    [ "${ok}" -ge 2 ] && break
-  else
-    ok=0
-    set_governor
+  all_cpus_set || set_governor
+  # No cpufreq policy on any CPU after a minute: the kernel has no frequency
+  # driver for this CPU (none loaded, or none for it), and none comes later.
+  if [ "${t}" -eq 60 ] && ! ls -d /sys/devices/system/cpu/cpu*/cpufreq >/dev/null 2>&1; then
+    echo "CPUFreqScaling: No CPU has cpufreq support after 60s, nothing to watch, exiting"
+    exit 0
   fi
 done
 
-# No cpufreq policy on any CPU after a minute: the kernel has no frequency
-# driver for this CPU (none loaded, or none for it), and none comes later.
-# Stop here rather than trying, and logging it, every 30s for good.
-policies=0
-for cpu in /sys/devices/system/cpu/cpu*; do
-  [ -d "${cpu}/cpufreq" ] && policies=$((policies + 1))
-done
-if [ "${policies}" -eq 0 ]; then
-  echo "CPUFreqScaling: No CPU has cpufreq support after 60s, nothing to watch, exiting"
-  exit 0
-fi
-
 if all_cpus_set; then
-  echo "CPUFreqScaling: All CPUs set to ${GOVERNOR}, watching"
+  echo "CPUFreqScaling: All CPUs set to ${GOVERNOR}, done"
 else
-  echo "CPUFreqScaling: Not all CPUs took ${GOVERNOR} within 60s, watching"
+  echo "CPUFreqScaling: Not all CPUs took ${GOVERNOR} within 120s, giving up"
 fi
-
-while true; do
-  sleep 30
-  GOVERNOR="$(want_governor)"
-  all_cpus_set && continue
-  echo "CPUFreqScaling: governor changed to $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null), setting ${GOVERNOR} again"
-  set_governor
-done
+exit 0
