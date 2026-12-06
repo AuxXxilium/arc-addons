@@ -35,9 +35,11 @@ all_cpus_set() {
 echo "CPUFreqScaling: Starting CPU frequency scaling setup"
 GOVERNOR="$(grep -o 'governor=[^ ]*' /proc/cmdline 2>/dev/null | cut -d'=' -f2)"
 
+# Nothing to do is no failure: exit 1 made systemd (Restart=on-failure)
+# start this again every 30s, for as long as the system ran.
 if [ -z "${GOVERNOR}" ]; then
   echo "CPUFreqScaling: No governor specified, exiting"
-  exit 1
+  exit 0
 fi
 
 if [ "${GOVERNOR}" != "schedutil" ]; then
@@ -83,6 +85,18 @@ for t in 0 10 20 30 40 50 60; do
     set_governor
   fi
 done
+
+# No cpufreq policy on any CPU after a minute: the kernel has no frequency
+# driver for this CPU (none loaded, or none for it), and none comes later.
+# Stop here rather than trying, and logging it, every 30s for good.
+policies=0
+for cpu in /sys/devices/system/cpu/cpu*; do
+  [ -d "${cpu}/cpufreq" ] && policies=$((policies + 1))
+done
+if [ "${policies}" -eq 0 ]; then
+  echo "CPUFreqScaling: No CPU has cpufreq support after 60s, nothing to watch, exiting"
+  exit 0
+fi
 
 if all_cpus_set; then
   echo "CPUFreqScaling: All CPUs set to ${GOVERNOR}, watching"
