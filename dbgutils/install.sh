@@ -74,6 +74,17 @@ getlog() {
   ip route >"${DEST_PATH}/ip-route.log" || true
 
   ls -l /sys/class/net/*/device/driver >"${DEST_PATH}/net-driver.log" || true
+  for N in /sys/class/net/*; do
+    echo "${N##*/} oper=$(cat "${N}/operstate" 2>/dev/null) carrier=$(cat "${N}/carrier" 2>/dev/null)"
+  done >"${DEST_PATH}/net-state.log" 2>&1 || true
+  # Every USB device and interface with its driver: a NIC or a disk with
+  # none is what a junior without a network or a loader disk shows.
+  for D in /sys/bus/usb/devices/*; do
+    [ -e "${D}" ] || continue
+    echo "${D##*/} id=$(cat "${D}/idVendor" 2>/dev/null):$(cat "${D}/idProduct" 2>/dev/null) speed=$(cat "${D}/speed" 2>/dev/null) config=$(cat "${D}/bConfigurationValue" 2>/dev/null) class=$(cat "${D}/bInterfaceClass" 2>/dev/null) driver=$(basename "$(readlink "${D}/driver" 2>/dev/null)" 2>/dev/null) $(cat "${D}/product" 2>/dev/null)"
+  done >"${DEST_PATH}/usb.log" 2>&1 || true
+  ps >"${DEST_PATH}/ps.log" 2>&1 || true
+  cat /proc/uptime >"${DEST_PATH}/uptime.log" 2>&1 || true
 
   ls -l /sys/class/block >"${DEST_PATH}/disk-block.log" || true
   ls -l /sys/class/scsi_host >"${DEST_PATH}/disk-scsi_host.log" || true
@@ -95,9 +106,59 @@ getlog() {
   echo 0 >/proc/sys/kernel/syno_install_flag 2>/dev/null
 }
 
+# Junior is the mode a box with no DSM on its disks, or one that failed to
+# start it, waits in for an installation. Its own stage (jrExit) runs as junior
+# begins, often before a USB loader disk is there, and nothing runs later: a
+# box that stays in junior without a network left no logs at all. So from the
+# early stage on, in the background: once the ramdisk says junior, a snapshot
+# at 1, 2 and 4 minutes of uptime. At 5 minutes a junior that still has no
+# IPv4 address, and no installation started, restarts into the loader's config
+# mode, where the logs can be read. A box that boots DSM leaves the ramdisk
+# (/addons goes with it) and the job ends without doing anything.
+injunior() {
+  grep -q "go to junior mode" /var/log/linuxrc.syno.log 2>/dev/null
+}
+
+installing() {
+  [ -e /tmp/installer_sh.log ] && return 0
+  ps 2>/dev/null | grep -v grep | grep -q -E "installer\.sh|/updater|synoupgrade"
+}
+
+hasipv4() {
+  ip -4 addr show 2>/dev/null | grep "inet " | grep -v -q " 127\."
+}
+
+waituptime() {
+  while [ "$(cut -d. -f1 /proc/uptime)" -lt "${1}" ]; do
+    [ -d /addons ] || return 1
+    sleep 5
+  done
+  [ -d /addons ]
+}
+
+juniorlogs() {
+  local T
+  for T in 60 120 240; do
+    waituptime "${T}" || return 0
+    injunior || continue
+    installing && continue
+    # Someone else has the loader disk mounted (the installer writes to it):
+    # getlog would take it away from them.
+    mount | grep -q -E "synoboot1|/mnt/p1" && continue
+    (getlog "junior-${T}s") >/dev/null 2>&1 || true
+  done
+  waituptime 300 || return 0
+  injunior || return 0
+  installing && return 0
+  hasipv4 && return 0
+  echo "dbgutils: junior for 5 minutes without a network, restarting into the loader's config mode" >/dev/kmsg 2>/dev/null || true
+  [ -x /usr/bin/loader-reboot.sh ] && /usr/bin/loader-reboot.sh config
+}
+
 if [ "${1}" = "early" ]; then
   echo "Installing addon dbgutils - ${1}"
-  getlog "${1}"
+  (getlog "${1}") || true
+  (juniorlogs) </dev/null >/dev/null 2>&1 &
 elif [ "${1}" = "jrExit" ]; then
   echo "Installing addon dbgutils - ${1}"
   getlog "${1}"
