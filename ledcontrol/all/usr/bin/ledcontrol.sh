@@ -6,14 +6,11 @@
 # See /LICENSE for more information.
 #
 
-UGREEN_LEDS_CLI="/usr/sbin/ugreen_leds_cli"
+UGREEN_LED="/usr/sbin/ugreen_led"
 
-# By exact process name. Matching "/usr/sbin/ugreen_led" in the command line also
-# hit /usr/sbin/ugreen_leds_cli, which the daemon spawns for every LED write, and
-# only the first match was killed - so it could take out a CLI call, leave the
-# daemon running, and start a second one beside it. Arc Control restarts the
-# daemon this way after saving a disk LED map, and a survivor would keep
-# driving the old one.
+# By exact process name, so nothing else whose command line contains
+# "ugreen_led" is hit. Arc Control restarts the daemon this way after saving a
+# disk LED map, and a survivor would keep driving the old one.
 _ugreen_running() { pkill -0 -x ugreen_led 2>/dev/null; }
 
 pkill -9 -x ugreen_led 2>/dev/null || true
@@ -26,13 +23,13 @@ done
 
 if [ "${1}" = "on" ]; then
     echo "Enable Ugreen LED"
-    ${UGREEN_LEDS_CLI} all -on -color 255 255 255 -brightness 26
+    "${UGREEN_LED}" on
 elif [ "${1}" = "off" ]; then
     echo "Disable Ugreen LED"
-    ${UGREEN_LEDS_CLI} all -off
+    "${UGREEN_LED}" off
 else
     if ! _ugreen_running; then
-        "/usr/sbin/ugreen_led" &
+        "${UGREEN_LED}" &
     fi
 fi
 

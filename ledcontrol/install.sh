@@ -13,20 +13,21 @@ if [ "${1}" = "late" ]; then
   mkdir -p "/tmpRoot/usr/arc/addons/" "/tmpRoot/usr/bin/" "/tmpRoot/usr/sbin/" "/tmpRoot/usr/lib/modules/" "/tmpRoot/usr/lib/systemd/system/multi-user.target.wants"
   cp -pf "${0}" "/tmpRoot/usr/arc/addons/"
   cp -pf /usr/bin/ledcontrol.sh /tmpRoot/usr/bin/ledcontrol.sh || true
-  cp -pf /usr/sbin/ugreen_leds_cli /tmpRoot/usr/sbin/ugreen_leds_cli || true
   cp -pf /usr/sbin/ugreen_led /tmpRoot/usr/sbin/ugreen_led || true
+  # ugreen_led writes the LED controllers itself now; the CLI an older
+  # loader put here is not used any more.
+  rm -f /tmpRoot/usr/sbin/ugreen_leds_cli
   cp -pf /usr/lib/modules/i2c-algo-bit.ko /tmpRoot/usr/lib/modules/i2c-algo-bit.ko || true
   cp -pf /usr/lib/modules/i2c-i801.ko /tmpRoot/usr/lib/modules/i2c-i801.ko || true
   cp -pf /usr/lib/modules/i2c-smbus.ko /tmpRoot/usr/lib/modules/i2c-smbus.ko || true
 
-  # Not setuid. Everything that runs them is root already: ledcontrol.service,
+  # Not setuid. Everything that runs it is root already: ledcontrol.service and
   # ledcontrol.sh from Arc Control's CGIs (root through arcsu or the package's
-  # own root privilege), and ugreen_led itself, which runs ugreen_leds_cli for
-  # every LED write. Setuid root only gave every local account - the web
+  # own root privilege). Setuid root only gave every local account - the web
   # server's user, any SSH login - the front panel's raw i2c and the daemon
   # that runs arcsu, as root. 0755 rather than leaving it to cp: a copy that
   # failed above would keep the setuid bit an older loader set.
-  chmod 0755 "/tmpRoot/usr/sbin/ugreen_leds_cli" "/tmpRoot/usr/sbin/ugreen_led" 2>/dev/null || true
+  chmod 0755 "/tmpRoot/usr/sbin/ugreen_led" 2>/dev/null || true
 
   # Load kernel modules
   insmod i2c-algo-bit
