@@ -66,12 +66,13 @@ SSKV=$([ -x "/usr/syno/bin/set_section_key_value" ] && echo "/usr/syno/bin/set_s
 
 # packages
 # Our package sources are added when missing; the ones the user added in
-# Package Center stay. Only an unreadable file is replaced.
+# Package Center stay. Only an unreadable file is replaced. imnks, which we
+# added before, closed on 2026-10-31: its entry is taken out again.
 FEEDS="/usr/syno/etc/packages/feeds"
-ARC_FEEDS='[{"feed":"https://apps.xpenology.tech","name":"xpenology"},{"feed":"https://packages.synocommunity.com","name":"synocommunity"},{"feed":"https://spk7.imnks.com","name":"imnks"}]'
+ARC_FEEDS='[{"feed":"https://apps.xpenology.tech","name":"xpenology"},{"feed":"https://packages.synocommunity.com","name":"synocommunity"}]'
 mkdir -p /usr/syno/etc/packages
 if [ -s "${FEEDS}" ] && jq -e 'type == "array"' "${FEEDS}" >/dev/null 2>&1; then
-  jq --argjson arc "${ARC_FEEDS}" '. as $have | $have + [$arc[] | select(.feed as $f | $have | map(.feed) | index($f) | not)]' "${FEEDS}" >"${FEEDS}.tmp" 2>/dev/null &&
+  jq --argjson arc "${ARC_FEEDS}" '[.[] | select((.feed // "" | ltrimstr("https://") | ltrimstr("http://") | rtrimstr("/")) != "spk7.imnks.com")] as $have | $have + [$arc[] | select(.feed as $f | $have | map(.feed) | index($f) | not)]' "${FEEDS}" >"${FEEDS}.tmp" 2>/dev/null &&
     mv -f "${FEEDS}.tmp" "${FEEDS}" || rm -f "${FEEDS}.tmp"
 else
   echo "${ARC_FEEDS}" >"${FEEDS}"
