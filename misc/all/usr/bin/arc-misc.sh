@@ -65,9 +65,17 @@ SSKV=$([ -x "/usr/syno/bin/set_section_key_value" ] && echo "/usr/syno/bin/set_s
 ###############################################################################
 
 # packages
-[ -f /usr/syno/etc/packages/feeds ] && rm -f /usr/syno/etc/packages/feeds
+# Our package sources are added when missing; the ones the user added in
+# Package Center stay. Only an unreadable file is replaced.
+FEEDS="/usr/syno/etc/packages/feeds"
+ARC_FEEDS='[{"feed":"https://apps.xpenology.tech","name":"xpenology"},{"feed":"https://packages.synocommunity.com","name":"synocommunity"},{"feed":"https://spk7.imnks.com","name":"imnks"}]'
 mkdir -p /usr/syno/etc/packages
-echo '[{"feed":"https://apps.xpenology.tech","name":"xpenology"},{"feed":"https://packages.synocommunity.com","name":"synocommunity"},{"feed":"https://spk7.imnks.com","name":"imnks"}]' >/usr/syno/etc/packages/feeds
+if [ -s "${FEEDS}" ] && jq -e 'type == "array"' "${FEEDS}" >/dev/null 2>&1; then
+  jq --argjson arc "${ARC_FEEDS}" '. as $have | $have + [$arc[] | select(.feed as $f | $have | map(.feed) | index($f) | not)]' "${FEEDS}" >"${FEEDS}.tmp" 2>/dev/null &&
+    mv -f "${FEEDS}.tmp" "${FEEDS}" || rm -f "${FEEDS}.tmp"
+else
+  echo "${ARC_FEEDS}" >"${FEEDS}"
+fi
 
 # network
 # Static addresses from the loader's network.<mac>=address/netmask/gateway/dns
