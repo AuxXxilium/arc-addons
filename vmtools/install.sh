@@ -93,6 +93,26 @@ if [ "${1}" = "late" ]; then
       echo "[Install]"
       echo "WantedBy=multi-user.target"
     } >"/tmpRoot/usr/lib/systemd/system/vmtools.service"
+
+    # The agent's guest-shutdown (Proxmox with "QEMU Guest Agent" on, also
+    # for a reboot) ran "/sbin/shutdown -P +0 ...". On DSM that is systemd
+    # 219's systemctl, which has no shutdownd for a time of "+0": it shut down
+    # anyway but exited with an error, the agent passed the error on, and
+    # Proxmox stopped its task with "VM quit/powerdown failed" (a reboot never
+    # started the VM again). This qemu-ga runs /usr/sbin/qgsd instead (the
+    # path patched in the binary, same length): it answers at once and leaves
+    # the shutdown to synopoweroff, as the acpid addon does for the button.
+    {
+      echo '#!/bin/sh'
+      echo '# qemu-ga guest-shutdown (vmtools addon). qemu-ga runs it as'
+      echo '# "shutdown -h <-P|-H|-r> +0 <message>": -r reboots, the others power off.'
+      echo 'R=""'
+      echo 'for a in "$@"; do [ "${a}" = "-r" ] && R="-r"; done'
+      echo 'logger -p err "Shutdown from the hypervisor (guest agent): $([ -n "${R}" ] && echo reboot || echo power off)"'
+      echo '(sleep 1; /usr/syno/sbin/synopoweroff ${R}) </dev/null >/dev/null 2>&1 &'
+      echo 'exit 0'
+    } >"/tmpRoot/usr/sbin/qgsd"
+    chmod 0755 "/tmpRoot/usr/sbin/qgsd"
   else
     {
       echo "[Unit]"
@@ -123,6 +143,7 @@ elif [ "${1}" = "uninstall" ]; then
 
   rm -f "/tmpRoot/usr/lib/systemd/system/multi-user.target.wants/vmtools.service"
   rm -f "/tmpRoot/usr/lib/systemd/system/vmtools.service"
+  rm -f "/tmpRoot/usr/sbin/qgsd"
 
   rm -rf /tmpRoot/usr/lib/open-vm-tools
   rm -rf /tmpRoot/etc/open-vm-tools
