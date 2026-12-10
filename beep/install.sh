@@ -25,6 +25,9 @@ if [ "${1}" = "late" ]; then
     BB="beep -f 500 -l 500 -d 500 -r 1"
     BS="beep -f 500 -l 500 -d 500 -r 1"
   fi
+  # Releases before July 2026 named the boot task BeepOnBoot; later ones
+  # never removed it, so a box that had the addon then beeped twice at boot.
+  /tmpRoot/usr/bin/sqlite3 "${ESYNOSCHEDULER_DB}" "DELETE FROM task WHERE task_name = 'BeepOnBoot';" 2>/dev/null
   # Written when missing or when they play something else than the value in
   # the config asks for (plain, or -m), so changing the value takes effect.
   # Tasks already right are left alone, and with them whether the user turned
@@ -50,6 +53,7 @@ elif [ "${1}" = "uninstall" ]; then
   if [ -f "${ESYNOSCHEDULER_DB}" ]; then
     echo "delete beep task from esynoscheduler.db"
     /tmpRoot/usr/bin/sqlite3 "${ESYNOSCHEDULER_DB}" <<EOF
+DELETE FROM task WHERE task_name LIKE 'BeepOnBoot';
 DELETE FROM task WHERE task_name LIKE 'BeepOnBootup';
 DELETE FROM task WHERE task_name LIKE 'BeepOnShutdown';
 EOF
