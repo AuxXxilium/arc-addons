@@ -137,12 +137,19 @@ elif [ "${1}" = "modules" ]; then
   # The core is shared: i915 and amdgpu are both built against it, so it is only
   # dead weight when neither vendor's GPU is present. Each vendor driver goes
   # when its own GPU is absent.
+  # The custom kernels' packs carry the GPU stack of Linux 6.18: i915, xe and
+  # amdgpu on one core, which adds drmbp_compat, gpu_buddy, drm_exec and
+  # drm_panel_backlight_quirks to it (names a 6.5 pack does not have are
+  # skipped by _rm_ko).
   DRM_CORE="drm drm_kms_helper drm_display_helper drm_buddy drm_mipi_dsi ttm dmabuf \
-            drm_ttm_helper drm_suballoc_helper drm_panel_orientation_quirks gpu-sched"
+            drm_ttm_helper drm_suballoc_helper drm_panel_orientation_quirks gpu-sched \
+            drmbp_compat gpu_buddy drm_exec drm_panel_backlight_quirks"
   I915_ONLY="i915 i915-compat intel-gtt"
   AMD_ONLY="amdgpu amdxcp"
+  XE_ONLY="xe drm_gpuvm drm_gpusvm_helper"
   I915KO="$(_find_ko i915)"
   AMDKO="$(_find_ko amdgpu)"
+  XEKO="$(_find_ko xe)"
 
   I915_WANTED=false
   if [ -n "${I915KO}" ] && [ -n "${GPU}" ]; then
@@ -163,15 +170,42 @@ elif [ "${1}" = "modules" ]; then
     echo "eudev: no Intel GPU present, removing i915"
   fi
 
+  # xe (6.18 packs): Lunar Lake, Panther and Wildcat Lake, Arc B. It takes the
+  # Intel GPUs i915 does not claim (the packs' softdep loads i915 first), by
+  # its own aliases as for i915; the IDs both name stay i915's.
+  XE_WANTED=false
+  if [ -n "${XEKO}" ] && [ -n "${GPU}" ]; then
+    XE_ALIASES="$(modinfo -F alias "${XEKO}" 2>/dev/null)"
+    I915_ALIASES="$( [ -n "${I915KO}" ] && modinfo -F alias "${I915KO}" 2>/dev/null)"
+    for _G in ${GPU}; do
+      PCI="pci:v0000$(echo "${_G}" | cut -c1-4)d0000$(echo "${_G}" | cut -c5-8)"
+      if [ -n "${I915_ALIASES}" ] && echo "${I915_ALIASES}" | grep -iq "${PCI}"; then
+        continue
+      fi
+      if echo "${XE_ALIASES}" | grep -iq "${PCI}"; then
+        XE_WANTED=true
+        echo "eudev: xe supports ${_G}"
+      fi
+    done
+    [ "${XE_WANTED}" = true ] && echo "eudev: keeping xe" || echo "eudev: removing xe"
+  elif [ -n "${XEKO}" ]; then
+    echo "eudev: no Intel GPU present, removing xe"
+  fi
+
   # DG2 loads its HuC through the GSC on the card, which i915 reaches via
-  # mei-gsc and mei_pxp, and the HuC does the encoder's bitrate control.
-  # Anywhere else mei-me would only bind the CPU's own ME, which DSM has
-  # never driven, so the MEI set stays only for a DG2.
-  MEI_ONLY="mei mei-me mei-gsc mei_pxp"
+  # mei-gsc and mei_pxp, and the HuC does the encoder's bitrate control. xe's
+  # GPUs need it too: Lunar, Panther and Wildcat Lake load the GSC firmware
+  # and through it the HuC with mei_gsc_proxy on the CPU's ME (mei-me), a
+  # Battlemage card through mei-gsc. Anywhere else mei-me would only bind the
+  # CPU's own ME, which DSM has never driven, so the MEI set goes.
+  MEI_ONLY="mei mei-me mei-gsc mei_pxp mei_gsc_proxy mei_lb"
   MEI_WANTED=false
   if [ "${I915_WANTED}" = true ] && _has_dg2; then
     MEI_WANTED=true
     echo "eudev: DG2 present, keeping mei for the HuC"
+  elif [ "${XE_WANTED}" = true ]; then
+    MEI_WANTED=true
+    echo "eudev: xe GPU present, keeping mei for the GSC and HuC"
   fi
 
   # Matched by vendor rather than by alias: amdgpu binds every 1002 display device
@@ -185,23 +219,24 @@ elif [ "${1}" = "modules" ]; then
     echo "eudev: no AMD GPU present, removing amdgpu"
   fi
 
-  if [ -n "${I915KO}" ] || [ -n "${AMDKO}" ]; then
-    if [ "${I915_WANTED}" = true ] || [ "${AMD_WANTED}" = true ]; then
+  if [ -n "${I915KO}" ] || [ -n "${AMDKO}" ] || [ -n "${XEKO}" ]; then
+    if [ "${I915_WANTED}" = true ] || [ "${AMD_WANTED}" = true ] || [ "${XE_WANTED}" = true ]; then
       # On a split set the backport has to come down to the module root, where
       # it replaces the 5.10 modules of the same name - the whole point of the
       # shadowing. On a flat set there is nothing to move and the mv is a no-op.
       [ -d /usr/lib/modules/update ] && mv -f /usr/lib/modules/update/* /usr/lib/modules/ 2>/dev/null
       [ "${I915_WANTED}" = true ] || _rm_ko ${I915_ONLY}
       [ "${AMD_WANTED}" = true ] || _rm_ko ${AMD_ONLY}
+      [ "${XE_WANTED}" = true ] || _rm_ko ${XE_ONLY}
     elif [ -n "$(_gpu_ids 10de)" ]; then
       # An NVIDIA card: its driver (a package, not the pack) needs the DRM
       # core - nvidia.ko links drm_gem_object_free & co. Without it in DSM's
       # tree, DSM's udev loads nvidia.ko at boot by its PCI alias and gets
       # "Unknown symbol drm_gem_object_free", before the package's own start.
       echo "eudev: NVIDIA GPU present, keeping the DRM core for its driver"
-      _rm_ko ${I915_ONLY} ${AMD_ONLY}
+      _rm_ko ${I915_ONLY} ${AMD_ONLY} ${XE_ONLY}
     else
-      _rm_ko ${I915_ONLY} ${AMD_ONLY} ${DRM_CORE}
+      _rm_ko ${I915_ONLY} ${AMD_ONLY} ${XE_ONLY} ${DRM_CORE}
     fi
   fi
   # After the merge above: a split set's update/ copies are in the module root
