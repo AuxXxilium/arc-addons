@@ -653,8 +653,8 @@ EOF
   # CPU performance scaling
   mount -t sysfs sysfs /sys
   modprobe acpi-cpufreq
+  CPUFREQ=$(ls -l /sys/devices/system/cpu/cpufreq/*/* 2>/dev/null | wc -l)
   if [ -f /tmpRoot/usr/lib/modules-load.d/70-cpufreq-kernel.conf ]; then
-    CPUFREQ=$(ls -l /sys/devices/system/cpu/cpufreq/*/* 2>/dev/null | wc -l)
     if [ ${CPUFREQ} -eq 0 ]; then
       echo "CPU does NOT support CPU Performance Scaling, disabling"
       sed -i 's/^acpi-cpufreq/# acpi-cpufreq/g' /tmpRoot/usr/lib/modules-load.d/70-cpufreq-kernel.conf
@@ -664,7 +664,11 @@ EOF
       cp -vpf /usr/lib/modules/cpufreq_* /tmpRoot/usr/lib/modules/
     fi
   fi
-  modprobe -r acpi-cpufreq
+  # Unloaded only when it made no policy: DSM loads it again, and the 5.10
+  # kernels' thermal exit path removes only the policy CPU's QoS request, so
+  # unloading a policy that spans several CPUs (shared _PSD, e.g. Mac Pro 6,1)
+  # warns per CPU and leaves the others' requests on the freed policy.
+  [ ${CPUFREQ} -eq 0 ] && modprobe -r acpi-cpufreq || true
   umount /sys
 
   # crypto-kernel
