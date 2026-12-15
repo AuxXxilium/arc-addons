@@ -167,9 +167,15 @@ drop_rw_holder() {
   rm -f "${RW_HOLDERS}/$(caller_pid)" 2>/dev/null
 }
 
-# Each mounted partition read-write; checked, not assumed.
+# Each mounted partition read-write; checked, not assumed. DSM's kernel refuses
+# to make a synoboot partition writable (EINVAL, "mount point not mounted or
+# bad option") while syno_install_flag is 0, and something in DSM puts it back
+# to 0 while the disk stays mounted: so it is set again here, as a fresh mount
+# sets it. Without it, every write within the five idle minutes after a read
+# (a CPU setting saved to the loader right after the page read it) failed.
 remount_rw() {
   local i
+  echo 1 | tee /proc/sys/kernel/syno_install_flag >/dev/null 2>&1 || true
   for i in 1 2 3; do
     [ "$(part_mode "${i}")" = "ro" ] || continue
     if mount -o remount,rw "/mnt/p${i}" 2>/dev/null && [ "$(part_mode "${i}")" = "rw" ]; then
