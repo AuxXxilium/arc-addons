@@ -125,6 +125,42 @@ _rm_unneeded() {
   _rm_ko ${_RMLIST}
 }
 
+# Realtek NICs with DASH remote management (RTL8111EP/FP and relatives: a
+# 10ec:8168 whose slot also carries the DASH firmware's functions 816a-816e)
+# are reset before r8168 binds them, so the driver starts from the chip's
+# reset state and not from what the loader's driver left across the kexec
+# (an HP EliteDesk 705 G4 had its link in the loader and never in DSM). The
+# loader does the same before it starts DSM; this is the backstop for a
+# loader that did not. Only a function without a driver is reset, and only
+# through the kernel's function reset: with other functions beside it, a
+# 5.10 kernel offers no bus or slot reset for it. Plain 8168s are not
+# touched; each skip is one line.
+_dash_reset() {
+  for _D in /sys/bus/pci/devices/*; do
+    [ "$(cat "${_D}/vendor" 2>/dev/null)" = "0x10ec" ] || continue
+    [ "$(cat "${_D}/device" 2>/dev/null)" = "0x8168" ] || continue
+    _DASH=false
+    for _F in "${_D%.*}".*; do
+      [ "${_F}" = "${_D}" ] && continue
+      [ "$(cat "${_F}/vendor" 2>/dev/null)" = "0x10ec" ] || continue
+      case "$(cat "${_F}/device" 2>/dev/null)" in
+        0x816a | 0x816b | 0x816c | 0x816d | 0x816e) _DASH=true ;;
+      esac
+    done
+    [ "${_DASH}" = true ] || continue
+    _B="$(basename "${_D}")"
+    if [ -e "${_D}/driver" ]; then
+      echo "eudev: Realtek DASH NIC ${_B} already has a driver, not reset"
+    elif [ ! -e "${_D}/reset" ]; then
+      echo "eudev: Realtek DASH NIC ${_B} offers no function reset, skipped"
+    elif echo 1 >"${_D}/reset" 2>/dev/null; then
+      echo "eudev: Realtek DASH NIC ${_B} reset"
+    else
+      echo "eudev: Realtek DASH NIC ${_B} reset failed"
+    fi
+  done
+}
+
 # Thunderbolt / USB4 devices: approve every one as it appears. The kernel only
 # connects a device's PCIe tunnel (an NVMe or SATA enclosure, a TB3 dock's own
 # USB controller) once userspace writes 1 to its "authorized"; a PC does that
@@ -318,6 +354,8 @@ elif [ "${1}" = "modules" ]; then
   fi
 
   /usr/sbin/depmod -a || echo "boot depmod skipped"
+  # Before udevd: nothing has bound the NICs yet.
+  _dash_reset
   /usr/sbin/udevd -d || {
     echo "FAIL"
     exit 1
