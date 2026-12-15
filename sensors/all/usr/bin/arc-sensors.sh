@@ -91,6 +91,8 @@ PWM_ORIG_FILE="${PWM_STATE_DIR}/pwm_orig"
 # 2. The driver's I/O ports are also an ACPI region (an ACPI resource conflict the kernel
 #    logged) and the driver bound anyway: the firmware's ACPI code drives the same
 #    registers. Any Super I/O driver: it87, nct6775, nct6683, w83627ehf, f71882fg, ...
+#    Not where the user overrode the conflict on purpose (acpi_enforce_resources=lax, or
+#    the driver's ignore_resource_conflict=1): they keep fan control.
 GIGABYTE_ID_DIR="/sys/class/gigabyte/id"
 GIGABYTE_GUARD_DRIVER="it87"
 GIGABYTE_FAILED=""
@@ -435,16 +437,45 @@ acpi_io_conflicts() {
   cat "${ACPI_CONFLICTS_FILE}" 2>/dev/null
 }
 
+# True when the user explicitly told the kernel or driver <drv> to bind despite an ACPI
+# resource conflict: acpi_enforce_resources=lax (or =no) on the kernel command line, or
+# the driver's ignore_resource_conflict=1 on the command line (<drv>.ignore_...), in its
+# sysfs parameter where the driver shows it, or in an "options <drv>" line of a modprobe
+# config. Arc itself sets none of these.
+ACPI_CMDLINE="/proc/cmdline"
+MODPROBE_DIRS="/etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d /run/modprobe.d /usr/local/lib/modprobe.d"
+acpi_override_set() {
+  local drv="${1}" mod cmdline v
+  mod="${drv//-/_}"
+  cmdline=" $(cat "${ACPI_CMDLINE}" 2>/dev/null) "
+  case "${cmdline}" in
+    *" acpi_enforce_resources=lax "* | *" acpi_enforce_resources=no "*) return 0 ;;
+  esac
+  printf '%s' "${cmdline}" | tr ' ' '\n' |
+    grep -qiE "^(${drv}|${mod})\.ignore_resource_conflict=(1|y|yes|true|on)?$" && return 0
+  v="$(cat "/sys/module/${mod}/parameters/ignore_resource_conflict" 2>/dev/null)"
+  case "${v}" in Y | y | 1) return 0 ;; esac
+  local d
+  for d in ${MODPROBE_DIRS}; do
+    [ -d "${d}" ] || continue
+    cat "${d}"/*.conf 2>/dev/null |
+      grep -qiE "^[[:space:]]*options[[:space:]]+(${drv}|${mod})[[:space:]].*\bignore_resource_conflict(=(1|y|yes|true|on))?([[:space:]]|$)" && return 0
+  done
+  return 1
+}
+
 # Signal 2. True when an I/O range driver <drv> holds (/proc/ioports) is also an ACPI
 # OpRegion the kernel warned about: the firmware's ACPI code drives the same registers.
 # The driver bound anyway (ignore_resource_conflict, its own board list, or
 # acpi_enforce_resources=lax), or it would hold no range. Not where the driver itself
 # says the conflict is expected: it87's board list marks boards whose OpRegion is never
-# used ("Ignoring expected ACPI resource conflict").
+# used ("Ignoring expected ACPI resource conflict"). Not either where the user overrode
+# the conflict on purpose (acpi_override_set): they keep fan control.
 acpi_conflict_ignored() {
   local drv="${1}" conflicts held
   conflicts="$(acpi_io_conflicts)"
   [ -n "${conflicts}" ] || return 1
+  acpi_override_set "${drv}" && return 1
   dmesg 2>/dev/null | grep -q "${drv}: Ignoring expected ACPI resource conflict" && return 1
   held="$(awk -F' : ' -v d="${drv}" '{ gsub(/^ +/, "", $1) } $2 == d { print $1 }' /proc/ioports 2>/dev/null | tr '-' ' ')"
   [ -n "${held}" ] || return 1
