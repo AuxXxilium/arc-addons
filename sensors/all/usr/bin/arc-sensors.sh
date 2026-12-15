@@ -78,16 +78,23 @@ PWM_FLOOR=77
 PWM_STATE_DIR="/run/arc-sensors"
 PWM_ORIG_FILE="${PWM_STATE_DIR}/pwm_orig"
 
-# Gigabyte guard. The it87 driver asks a Gigabyte board's firmware for its board IDs
-# through an SMI call, and shows the answer in ${GIGABYTE_ID_DIR}/gigabyte_siv and
-# gigabyte_lid ("unavailable" when the call failed; dmesg then says "Gigabyte SMI call
-# failed" / "Failed to read Gigabyte SIV ID"). Where it failed, the board firmware still
-# drives that chip's fans in a way the driver does not know, and taking them over has
-# switched such a board off (H81M-DS2 with an IT8620E). Those fans are left to the
-# firmware; every other board and chip is unchanged.
+# Firmware guard. A chip's fans are left to the board firmware (no manual mode, one log
+# line, temperatures still shown) when its hwmon driver reported that it could not
+# coordinate with the firmware, whatever the board and chip:
+# 1. it87 asked the firmware for the board IDs and the call failed. it87 shows the answer
+#    in ${GIGABYTE_ID_DIR}/gigabyte_siv and gigabyte_lid ("unavailable" when the SMI call
+#    failed; dmesg then says "Gigabyte SMI call failed" / "Failed to read Gigabyte SIV
+#    ID"). The firmware then drives the chip in a way the driver does not know, and
+#    taking its fans over has switched a board off (H81M-DS2 with an IT8620E). it87 from
+#    arc-modules/arc-custom with firmware_calls makes that call only for the chips that
+#    use it (IT8688E, IT8689E, IT879x); an older build made it on every Gigabyte board.
+# 2. The driver's I/O ports are also an ACPI region (an ACPI resource conflict the kernel
+#    logged) and the driver bound anyway: the firmware's ACPI code drives the same
+#    registers. Any Super I/O driver: it87, nct6775, nct6683, w83627ehf, f71882fg, ...
 GIGABYTE_ID_DIR="/sys/class/gigabyte/id"
 GIGABYTE_GUARD_DRIVER="it87"
 GIGABYTE_FAILED=""
+ACPI_CONFLICTS_FILE="${PWM_STATE_DIR}/acpi_io_conflicts"
 GUARDED_HWMONS=""
 
 apply_amd_tctl_offset() {
@@ -395,9 +402,9 @@ discover_fans() {
   done
 }
 
-# True when it87 tried the Gigabyte firmware's board IDs and the SMI call failed.
-# The sysfs files are the driver's own record of it; dmesg is the fallback for a build
-# without them. Worked out once per run.
+# Signal 1. True when it87 tried the Gigabyte firmware's board IDs and the SMI call
+# failed. The sysfs files are the driver's own record of it; dmesg is the fallback for a
+# build without them. Worked out once per run.
 gigabyte_ids_failed() {
   if [ -z "${GIGABYTE_FAILED}" ]; then
     GIGABYTE_FAILED=0
@@ -413,18 +420,68 @@ gigabyte_ids_failed() {
   [ "${GIGABYTE_FAILED}" = "1" ]
 }
 
-# True if the fans of hwmon<idx> stay with the board firmware (see GIGABYTE_ID_DIR):
-# the chip is driven by it87 and its Gigabyte path failed. Says why once per chip.
+# The I/O ranges the kernel found to be ACPI OpRegions as well, "<start> <end>" (hex,
+# lowercase, no 0x) per line. ACPICA logs each one at the driver's
+# acpi_check_resource_conflict() ("SystemIO range 0x...-0x... conflicts with OpRegion"),
+# also where the driver then binds anyway. Read from dmesg once per boot and kept in
+# ${ACPI_CONFLICTS_FILE}, so a restart long after boot still knows them.
+acpi_io_conflicts() {
+  if [ ! -f "${ACPI_CONFLICTS_FILE}" ]; then
+    mkdir -p "${PWM_STATE_DIR}"
+    dmesg 2>/dev/null |
+      sed -n 's/.*SystemIO range 0x\([0-9A-Fa-f]*\)-0x\([0-9A-Fa-f]*\) conflicts with OpRegion.*/\1 \2/p' |
+      tr 'A-F' 'a-f' | sort -u >"${ACPI_CONFLICTS_FILE}"
+  fi
+  cat "${ACPI_CONFLICTS_FILE}" 2>/dev/null
+}
+
+# Signal 2. True when an I/O range driver <drv> holds (/proc/ioports) is also an ACPI
+# OpRegion the kernel warned about: the firmware's ACPI code drives the same registers.
+# The driver bound anyway (ignore_resource_conflict, its own board list, or
+# acpi_enforce_resources=lax), or it would hold no range. Not where the driver itself
+# says the conflict is expected: it87's board list marks boards whose OpRegion is never
+# used ("Ignoring expected ACPI resource conflict").
+acpi_conflict_ignored() {
+  local drv="${1}" conflicts held
+  conflicts="$(acpi_io_conflicts)"
+  [ -n "${conflicts}" ] || return 1
+  dmesg 2>/dev/null | grep -q "${drv}: Ignoring expected ACPI resource conflict" && return 1
+  held="$(awk -F' : ' -v d="${drv}" '{ gsub(/^ +/, "", $1) } $2 == d { print $1 }' /proc/ioports 2>/dev/null | tr '-' ' ')"
+  [ -n "${held}" ] || return 1
+  # Any overlap of a held range with a conflicting one (bash does the hex; BusyBox awk
+  # has no strtonum).
+  local hs he cs ce
+  while read -r hs he; do
+    [ -n "${hs}" ] || continue
+    hs=$((16#${hs})); he=$((16#${he}))
+    while read -r cs ce; do
+      [ -n "${cs}" ] || continue
+      cs=$((16#${cs})); ce=$((16#${ce}))
+      [ "${hs}" -le "${ce}" ] && [ "${cs}" -le "${he}" ] && return 0
+    done <<<"${conflicts}"
+  done <<<"${held}"
+  return 1
+}
+
+# True if the fans of hwmon<idx> stay with the board firmware: its driver reported that
+# it could not coordinate with the firmware (signal 1 or 2 above). Says why once per chip.
 hwmon_left_to_firmware() {
-  local idx="${1}" drv
+  local idx="${1}" drv why=""
   drv="$(readlink -f "/sys/class/hwmon/hwmon${idx}/device/driver" 2>/dev/null)"
-  [ "${drv##*/}" = "${GIGABYTE_GUARD_DRIVER}" ] || return 1
-  gigabyte_ids_failed || return 1
+  drv="${drv##*/}"
+  [ -n "${drv}" ] || return 1
+  if [ "${drv}" = "${GIGABYTE_GUARD_DRIVER}" ] && gigabyte_ids_failed; then
+    why="it87 could not read the Gigabyte board IDs (SMI call failed)"
+  elif acpi_conflict_ignored "${drv}"; then
+    why="${drv}'s I/O ports are an ACPI region the firmware uses too (ACPI resource conflict, ignored)"
+  else
+    return 1
+  fi
   case " ${GUARDED_HWMONS} " in
     *" ${idx} "*) ;;
     *)
       GUARDED_HWMONS="${GUARDED_HWMONS} ${idx}"
-      echo "arc-sensors: fans of $(hwmon_platform "${idx}") (hwmon${idx}) left to the board firmware: it87 could not read the Gigabyte board IDs (SMI call failed), manual fan control is not safe on this board"
+      echo "arc-sensors: fans of $(hwmon_platform "${idx}") (hwmon${idx}) left to the board firmware: ${why}, manual fan control is not safe on this board"
       ;;
   esac
   return 0
