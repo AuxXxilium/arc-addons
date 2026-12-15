@@ -85,6 +85,46 @@ _rm_ko() {
   done
 }
 
+# Delete the named modules from the module root, except those a module that
+# stays still depends on (its modinfo depends, followed until nothing more
+# turns up). The GPU lists below say which modules belong to which vendor; the
+# modules themselves say what they need, and a list can be wrong about that:
+# on the official 5.10 kernels drm itself depends on i915-compat, which carries
+# the HDMI infoframe helpers those kernels do not export, and the list that
+# took it away with i915 left drm, amdgpu and the NVIDIA driver on "Unknown
+# symbol" on every machine without an Intel GPU. Names are compared with "-"
+# and "_" alike, as the kernel does.
+_rm_unneeded() {
+  [ -n "$*" ] || return 0
+  _RMLIST="$*"
+  _KEEP=""
+  for _F in /usr/lib/modules/*.ko; do
+    [ -f "${_F}" ] || continue
+    case " ${_RMLIST} " in
+      *" $(basename "${_F}" .ko) "*) ;;
+      *) _KEEP="${_KEEP} ${_F}" ;;
+    esac
+  done
+  while [ -n "${_KEEP}" ]; do
+    _DEPS=" $(modinfo -F depends ${_KEEP} 2>/dev/null | tr ',\n' '  ' | tr '-' '_') "
+    _KEEP=""
+    _LEFT=""
+    for _M in ${_RMLIST}; do
+      case "${_DEPS}" in
+        *" $(echo "${_M}" | tr '-' '_') "*)
+          if [ -f "/usr/lib/modules/${_M}.ko" ]; then
+            echo "eudev: keeping ${_M}, a module that stays depends on it"
+            _KEEP="${_KEEP} /usr/lib/modules/${_M}.ko"
+          fi
+          ;;
+        *) _LEFT="${_LEFT} ${_M}" ;;
+      esac
+    done
+    _RMLIST="${_LEFT}"
+  done
+  _rm_ko ${_RMLIST}
+}
+
 # Thunderbolt / USB4 devices: approve every one as it appears. The kernel only
 # connects a device's PCIe tunnel (an NVMe or SATA enclosure, a TB3 dock's own
 # USB controller) once userspace writes 1 to its "authorized"; a PC does that
@@ -140,7 +180,11 @@ elif [ "${1}" = "modules" ]; then
   # The custom kernels' packs carry the GPU stack of Linux 6.18: i915, xe and
   # amdgpu on one core, which adds drmbp_compat, gpu_buddy, drm_exec and
   # drm_panel_backlight_quirks to it (names a 6.5 pack does not have are
-  # skipped by _rm_ko).
+  # skipped by _rm_ko). i915-compat, the 6.5 backport's compat layer, is
+  # listed with i915 but is no i915 module only: on the official 5.10
+  # kernels drm, drm_display_helper and amdgpu need it too (it exports the
+  # HDMI infoframe helpers those kernels lack), and _rm_unneeded keeps it
+  # wherever a module that stays depends on it.
   DRM_CORE="drm drm_kms_helper drm_display_helper drm_buddy drm_mipi_dsi ttm dmabuf \
             drm_ttm_helper drm_suballoc_helper drm_panel_orientation_quirks gpu-sched \
             drmbp_compat gpu_buddy drm_exec drm_panel_backlight_quirks"
@@ -219,29 +263,33 @@ elif [ "${1}" = "modules" ]; then
     echo "eudev: no AMD GPU present, removing amdgpu"
   fi
 
+  # What goes is collected first and deleted in one go by _rm_unneeded, which
+  # keeps anything a module that stays depends on.
+  GPU_RM=""
   if [ -n "${I915KO}" ] || [ -n "${AMDKO}" ] || [ -n "${XEKO}" ]; then
     if [ "${I915_WANTED}" = true ] || [ "${AMD_WANTED}" = true ] || [ "${XE_WANTED}" = true ]; then
       # On a split set the backport has to come down to the module root, where
       # it replaces the 5.10 modules of the same name - the whole point of the
       # shadowing. On a flat set there is nothing to move and the mv is a no-op.
       [ -d /usr/lib/modules/update ] && mv -f /usr/lib/modules/update/* /usr/lib/modules/ 2>/dev/null
-      [ "${I915_WANTED}" = true ] || _rm_ko ${I915_ONLY}
-      [ "${AMD_WANTED}" = true ] || _rm_ko ${AMD_ONLY}
-      [ "${XE_WANTED}" = true ] || _rm_ko ${XE_ONLY}
+      [ "${I915_WANTED}" = true ] || GPU_RM="${GPU_RM} ${I915_ONLY}"
+      [ "${AMD_WANTED}" = true ] || GPU_RM="${GPU_RM} ${AMD_ONLY}"
+      [ "${XE_WANTED}" = true ] || GPU_RM="${GPU_RM} ${XE_ONLY}"
     elif [ -n "$(_gpu_ids 10de)" ]; then
       # An NVIDIA card: its driver (a package, not the pack) needs the DRM
       # core - nvidia.ko links drm_gem_object_free & co. Without it in DSM's
       # tree, DSM's udev loads nvidia.ko at boot by its PCI alias and gets
       # "Unknown symbol drm_gem_object_free", before the package's own start.
       echo "eudev: NVIDIA GPU present, keeping the DRM core for its driver"
-      _rm_ko ${I915_ONLY} ${AMD_ONLY} ${XE_ONLY}
+      GPU_RM="${I915_ONLY} ${AMD_ONLY} ${XE_ONLY}"
     else
-      _rm_ko ${I915_ONLY} ${AMD_ONLY} ${XE_ONLY} ${DRM_CORE}
+      GPU_RM="${I915_ONLY} ${AMD_ONLY} ${XE_ONLY} ${DRM_CORE}"
     fi
   fi
   # After the merge above: a split set's update/ copies are in the module root
   # by now, or go with update/ below.
-  [ "${MEI_WANTED}" = true ] || _rm_ko ${MEI_ONLY}
+  [ "${MEI_WANTED}" = true ] || GPU_RM="${GPU_RM} ${MEI_ONLY}"
+  _rm_unneeded ${GPU_RM}
   # Nothing below may see update/ any more: it is either merged, or its content
   # is unwanted. Anything else left in there would still outrank the base set at
   # depmod time without ever appearing in modules.order.
