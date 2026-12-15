@@ -55,6 +55,25 @@ if [ "${GOVERNOR}" != "schedutil" ]; then
   done
 fi
 
+# With HWP (Intel Speed Shift) on, the processor picks its own clock across
+# its whole range and the governor is not enforced: cores run below
+# scaling_min_freq and above a scaling_max_freq cap, and every governor gives
+# the same clocks. The Arc custom kernel turns HWP on where the firmware has no
+# _PSS (dmesg "x86/hybrid: HWP enabled"); MSR_PM_ENABLE (0x770) bit 0 says so
+# on any kernel. Nothing is written then; Arc Control's Energy Performance
+# Preference is the setting that counts.
+hwp_active() {
+  local v
+  dmesg 2>/dev/null | grep -q 'x86/hybrid: HWP enabled' && return 0
+  grep -qw hwp /proc/cpuinfo 2>/dev/null && [ -r /dev/cpu/0/msr ] || return 1
+  v="$(dd if=/dev/cpu/0/msr bs=8 count=1 skip=$((0x770)) iflag=skip_bytes 2>/dev/null | od -An -tu8 | tr -d ' \n')"
+  [ -n "${v}" ] && [ $((v & 1)) -eq 1 ]
+}
+if hwp_active; then
+  echo "CPUFreqScaling: HWP is active, the processor picks its own clock; governor ${GOVERNOR} not set"
+  exit 0
+fi
+
 # The governor asked for: one chosen on Arc Control's Tuning page, which it
 # keeps in /usr/local/etc/rc.d/S99governor.sh and which outranks the loader's,
 # else the loader's from the kernel command line. Read again on every check,
