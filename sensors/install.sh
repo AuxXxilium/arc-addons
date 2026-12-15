@@ -45,6 +45,9 @@ if [ "${1}" = "late" ]; then
       echo "[Service]"
       echo "Type=simple"
       echo "ExecStart=/usr/bin/arc-sensors.sh"
+      # After any end of the daemon, a crash or kill -9 included: the fans go back
+      # to the board firmware.
+      echo "ExecStopPost=/usr/bin/arc-sensors.sh restore"
       echo "Restart=on-failure"
       echo "RestartSec=5"
       echo "StartLimitBurst=5"

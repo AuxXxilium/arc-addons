@@ -62,6 +62,34 @@ FAN2GO_DB_DISK="/etc/fan2go/fan2go.db"
 # Discovered fan channels (hwmonX/pwmY), populated by load_fan_channels / save_fan_channels
 FAN_CHANNELS=()
 
+# The lowest duty fan control ever gives a fan: 77 of 255, 30%. Nothing tells which
+# header holds the CPU fan (it87 and most Super I/O chips have no fan labels), so every
+# fan is treated as one that must never stand still. fan2go gets a pwm map that lifts
+# every value below this to it, which covers its first-run analysis as well as normal
+# control: the analysis used to sweep each fan down to PWM 0, stopping the CPU fan, and
+# a board whose firmware watches that fan can switch itself off. A fan that needs more
+# than this to turn still gets it: the analysis finds that fan's start value above it.
+PWM_FLOOR=77
+
+# Each claimed channel's firmware state, "<pwmN_enable path> <enable> <pwm>" per line.
+# It lives in /run, not in this process, so `arc-sensors.sh restore` (the unit's
+# ExecStopPost) can hand the fans back to the firmware after any end of the daemon:
+# a crash, kill -9, or fan2go dying under it.
+PWM_STATE_DIR="/run/arc-sensors"
+PWM_ORIG_FILE="${PWM_STATE_DIR}/pwm_orig"
+
+# Gigabyte guard. The it87 driver asks a Gigabyte board's firmware for its board IDs
+# through an SMI call, and shows the answer in ${GIGABYTE_ID_DIR}/gigabyte_siv and
+# gigabyte_lid ("unavailable" when the call failed; dmesg then says "Gigabyte SMI call
+# failed" / "Failed to read Gigabyte SIV ID"). Where it failed, the board firmware still
+# drives that chip's fans in a way the driver does not know, and taking them over has
+# switched such a board off (H81M-DS2 with an IT8620E). Those fans are left to the
+# firmware; every other board and chip is unchanged.
+GIGABYTE_ID_DIR="/sys/class/gigabyte/id"
+GIGABYTE_GUARD_DRIVER="it87"
+GIGABYTE_FAILED=""
+GUARDED_HWMONS=""
+
 apply_amd_tctl_offset() {
   local offset=0 conf="/etc/sensors.d/k10temp-tdie.conf"
   grep -q 'AuthenticAMD' /proc/cpuinfo 2>/dev/null || return
@@ -355,6 +383,7 @@ discover_fans() {
   for HW in /sys/class/hwmon/hwmon*; do
     local IDX
     IDX="$(basename "${HW}" | sed 's/hwmon//')"
+    hwmon_left_to_firmware "${IDX}" && continue
     for FAN in "${HW}"/fan[0-9]*_input; do
       [ -r "${FAN}" ] || continue
       local FNUM
@@ -364,6 +393,134 @@ discover_fans() {
       FAN_CHANNELS+=("hwmon${IDX}/pwm${FNUM}")
     done
   done
+}
+
+# True when it87 tried the Gigabyte firmware's board IDs and the SMI call failed.
+# The sysfs files are the driver's own record of it; dmesg is the fallback for a build
+# without them. Worked out once per run.
+gigabyte_ids_failed() {
+  if [ -z "${GIGABYTE_FAILED}" ]; then
+    GIGABYTE_FAILED=0
+    if [ -d "${GIGABYTE_ID_DIR}" ]; then
+      local f
+      for f in gigabyte_siv gigabyte_lid; do
+        [ "$(cat "${GIGABYTE_ID_DIR}/${f}" 2>/dev/null)" = "unavailable" ] && GIGABYTE_FAILED=1
+      done
+    elif dmesg 2>/dev/null | grep -qE 'it87: (Gigabyte SMI call failed|Failed to read Gigabyte (SIV|LID) ID)'; then
+      GIGABYTE_FAILED=1
+    fi
+  fi
+  [ "${GIGABYTE_FAILED}" = "1" ]
+}
+
+# True if the fans of hwmon<idx> stay with the board firmware (see GIGABYTE_ID_DIR):
+# the chip is driven by it87 and its Gigabyte path failed. Says why once per chip.
+hwmon_left_to_firmware() {
+  local idx="${1}" drv
+  drv="$(readlink -f "/sys/class/hwmon/hwmon${idx}/device/driver" 2>/dev/null)"
+  [ "${drv##*/}" = "${GIGABYTE_GUARD_DRIVER}" ] || return 1
+  gigabyte_ids_failed || return 1
+  case " ${GUARDED_HWMONS} " in
+    *" ${idx} "*) ;;
+    *)
+      GUARDED_HWMONS="${GUARDED_HWMONS} ${idx}"
+      echo "arc-sensors: fans of $(hwmon_platform "${idx}") (hwmon${idx}) left to the board firmware: it87 could not read the Gigabyte board IDs (SMI call failed), manual fan control is not safe on this board"
+      ;;
+  esac
+  return 0
+}
+
+# Look up a pwmN_enable path's saved firmware state; echoes "<enable> <pwm>".
+pwm_orig_lookup() {
+  [ -f "${PWM_ORIG_FILE}" ] || return 1
+  awk -v k="${1}" '$1 == k { print $2, $3; found = 1; exit } END { exit !found }' "${PWM_ORIG_FILE}"
+}
+
+# Switch every channel in FAN_CHANNELS to manual control, noting its firmware state
+# first (once: a state already on file is from before we touched it, so a restart after
+# a crash does not take our own manual mode for the firmware's). The duty is lifted to
+# PWM_FLOOR at once, so no fan waits below it for fan2go to start. Safe to repeat.
+take_manual_control() {
+  local chan pwm en state cur
+  mkdir -p "${PWM_STATE_DIR}"
+  for chan in "${FAN_CHANNELS[@]}"; do
+    pwm="/sys/class/hwmon/${chan}"
+    en="${pwm}_enable"
+    [ -w "${en}" ] || continue
+    if [ -z "${PWM_ENABLE_ORIG[${en}]}" ]; then
+      state="$(pwm_orig_lookup "${en}")"
+      if [ -z "${state}" ]; then
+        state="$(cat "${en}" 2>/dev/null) $(cat "${pwm}" 2>/dev/null)"
+        echo "${en} ${state}" >>"${PWM_ORIG_FILE}"
+      fi
+      PWM_ENABLE_ORIG["${en}"]="${state}"
+    fi
+    echo 1 >"${en}" 2>/dev/null
+    read -r cur 2>/dev/null <"${pwm}"
+    [ "${cur:-0}" -lt "${PWM_FLOOR}" ] 2>/dev/null && echo "${PWM_FLOOR}" >"${pwm}" 2>/dev/null
+  done
+}
+
+# Give one pwmN_enable path back to the firmware state it had, and forget it.
+restore_pwm_channel() {
+  local en="${1}" state e p
+  state="${PWM_ENABLE_ORIG[${en}]:-$(pwm_orig_lookup "${en}")}"
+  if [ -n "${state}" ] && [ -w "${en}" ]; then
+    read -r e p <<<"${state}"
+    echo "${e}" >"${en}" 2>/dev/null
+    # The firmware had it in manual mode too: its duty goes back as well.
+    [ "${e}" = "1" ] && [ -n "${p}" ] && echo "${p}" >"${en%_enable}" 2>/dev/null
+  fi
+  unset "PWM_ENABLE_ORIG[${en}]"
+  if [ -f "${PWM_ORIG_FILE}" ]; then
+    awk -v k="${en}" '$1 != k' "${PWM_ORIG_FILE}" >"${PWM_ORIG_FILE}.tmp" 2>/dev/null
+    mv -f "${PWM_ORIG_FILE}.tmp" "${PWM_ORIG_FILE}"
+  fi
+}
+
+# Give every claimed channel back to the firmware: the ones this process knows and
+# the ones on file, which is all of them even in a fresh process (ExecStopPost).
+restore_all_pwm() {
+  local en
+  for en in "${!PWM_ENABLE_ORIG[@]}"; do
+    restore_pwm_channel "${en}"
+  done
+  if [ -f "${PWM_ORIG_FILE}" ]; then
+    for en in $(awk '{ print $1 }' "${PWM_ORIG_FILE}"); do
+      restore_pwm_channel "${en}"
+    done
+    rm -f "${PWM_ORIG_FILE}"
+  fi
+}
+
+# What the chip reads back for each duty fan2go may write (PWM_FLOOR..255), as the
+# fan's setPwmToGetPwmMap. fan2go would measure this itself, but its sweep starts at
+# PWM 0. "identity" when every value reads back as written (nct67xx, newer it87), else
+# the measured values (7-bit chips round). Measured once per boot, kept in /run.
+pwm_readback_map() {
+  local chan="${1}" cache="${PWM_STATE_DIR}/readback_${1//\//_}"
+  if [ -s "${cache}" ]; then
+    cat "${cache}"
+    return
+  fi
+  local pwm="/sys/class/hwmon/${chan}" orig v got prev=-1 same=1 ok=1 values=""
+  read -r orig 2>/dev/null <"${pwm}" || { echo "identity"; return; }
+  for ((v = PWM_FLOOR; v <= 255; v++)); do
+    echo "${v}" >"${pwm}" 2>/dev/null || { ok=0; break; }
+    read -r got 2>/dev/null <"${pwm}" || { ok=0; break; }
+    [[ "${got}" =~ ^[0-9]+$ ]] && [ "${got}" -ge "${prev}" ] || { ok=0; break; }
+    [ "${got}" = "${v}" ] || same=0
+    prev="${got}"
+    values+="        ${v}: ${got}"$'\n'
+  done
+  echo "${orig}" >"${pwm}" 2>/dev/null
+  mkdir -p "${PWM_STATE_DIR}"
+  if [ "${ok}" -eq 0 ] || [ "${same}" -eq 1 ]; then
+    echo "identity" >"${cache}"
+  else
+    printf '\n      values:\n%s' "${values%$'\n'}" >"${cache}"
+  fi
+  cat "${cache}"
 }
 
 # Find the best CPU temp sensor path (hwmonX/tempY_input).
@@ -487,6 +644,11 @@ YAML
         max_pwm="${learned_max}"
       fi
 
+      # pwmMap: every value fan2go writes, in its first-run analysis as in normal
+      # control, goes through this map. Below PWM_FLOOR it is lifted to PWM_FLOOR, above
+      # it is 1:1, so curve values keep their meaning and an analysis saved by an older
+      # version still fits. setPwmToGetPwmMap is given too, because fan2go's own
+      # measurement of it sweeps the fan from PWM 0.
       cat <<YAML
   - id: "${fan_id}"
     hwmon:
@@ -496,6 +658,12 @@ YAML
     neverStop: true
     minPwm: ${min_pwm}
     maxPwm: ${max_pwm}
+    pwmMap:
+      linear:
+        0: ${PWM_FLOOR}
+        $(( PWM_FLOOR + 1 )): $(( PWM_FLOOR + 1 ))
+        255: 255
+    setPwmToGetPwmMap: $(pwm_readback_map "${chan}")
     useUnscaledCurveValues: true
     curve: "curve_${hw_idx}_${fan_idx}"
 YAML
@@ -605,12 +773,13 @@ watch_fan2go_pwm() {
 
 stop_fan2go() {
   if [ -n "${FAN2GO_WATCHER_PID}" ]; then
-    kill "${FAN2GO_WATCHER_PID}" 2>/dev/null || true
+    # The /proc test spares DSM's bash its BASH_ERR syslog line for a pid that is gone.
+    [ -d "/proc/${FAN2GO_WATCHER_PID}" ] && kill "${FAN2GO_WATCHER_PID}" 2>/dev/null
     wait "${FAN2GO_WATCHER_PID}" 2>/dev/null || true
     FAN2GO_WATCHER_PID=""
   fi
   if [ -n "${FAN2GO_PID}" ]; then
-    kill -9 "${FAN2GO_PID}" 2>/dev/null || true
+    [ -d "/proc/${FAN2GO_PID}" ] && kill -9 "${FAN2GO_PID}" 2>/dev/null
     wait "${FAN2GO_PID}" 2>/dev/null || true
     FAN2GO_PID=""
   fi
@@ -660,8 +829,7 @@ restore_excluded_pwm_enable() {
   for PWM_ENABLE in "${!PWM_ENABLE_ORIG[@]}"; do
     [[ "${PWM_ENABLE}" =~ hwmon([0-9]+)/pwm([0-9]+)_enable$ ]] || continue
     fan_is_excluded "$(fan_curve_key "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")" || continue
-    [ -w "${PWM_ENABLE}" ] && echo "${PWM_ENABLE_ORIG[${PWM_ENABLE}]}" >"${PWM_ENABLE}" 2>/dev/null
-    unset "PWM_ENABLE_ORIG[${PWM_ENABLE}]"
+    restore_pwm_channel "${PWM_ENABLE}"
   done
 }
 
@@ -688,24 +856,24 @@ init_fans() {
   # entirely under BIOS/hardware automatic control.
   load_task
 
-  # Save original pwm*_enable values and switch to manual mode so pwm* nodes become writable
-  for PWM_ENABLE in /sys/class/hwmon/hwmon*/pwm*_enable; do
-    [[ "${PWM_ENABLE}" =~ hwmon([0-9]+)/pwm([0-9]+)_enable$ ]] || continue
-    local _hw_idx="${BASH_REMATCH[1]}" _fan_idx="${BASH_REMATCH[2]}"
-    fan_is_excluded "$(fan_curve_key "${_hw_idx}" "${_fan_idx}")" && continue
-    [ -w "${PWM_ENABLE}" ] || continue
-    [ -z "${PWM_ENABLE_ORIG[${PWM_ENABLE}]}" ] && PWM_ENABLE_ORIG["${PWM_ENABLE}"]="$(cat "${PWM_ENABLE}" 2>/dev/null)"
-    echo 1 >"${PWM_ENABLE}"
-  done
-
+  # Only the channels fan2go will drive are switched to manual: a pwm channel with no
+  # fan input, an excluded fan and a chip left to the firmware keep the firmware's
+  # control, instead of sitting in manual mode at a duty nobody adjusts.
   discover_fans
 
   if [ "${#FAN_CHANNELS[@]}" -eq 0 ]; then
+    if [ -n "${GUARDED_HWMONS}" ]; then
+      # Temperatures and fan speeds stay visible (support_fan stays on); there is just
+      # nothing for fan control to do, and retrying will not change that.
+      echo "No PWM fans left for fan control, the board firmware keeps them."
+      return 2
+    fi
     echo "No controllable PWM fans found (no fan with a writable pwm channel), skipping fan control..."
     set_fan_conf "no"
     return 1
   fi
 
+  take_manual_control
   save_fan_channels
   update_task
   return 0
@@ -833,16 +1001,28 @@ main() {
   # it stopped - the unit uses Restart=on-failure, so a clean exit is final.
   local NOFAN_MAX_RETRIES=10
 
+  # fan2go ending on its own (crash, OOM kill, a config it rejects) leaves its fans in
+  # manual mode at whatever duty it set last. The fans go back to the firmware at once
+  # and fan2go is started again 30s later; after FAN2GO_MAX_DEATHS ends in a row, each
+  # within 10 minutes of its start, the firmware keeps them and this exits.
+  local FAN2GO_MAX_DEATHS=3 Fan2goDeaths=0 Fan2goRetryTick=0 Fan2goStarted=0 rc
+
   trap 'reload_config' HUP
 
   # Resolve the mode only after init_fans, since it runs load_task and that is what
   # populates FANMODE. Reading it earlier would always see an empty FANMODE and fall back
   # to synoinfo, so a mode set in the task would not apply until the first reload.
-  if init_fans; then
+  init_fans
+  rc=$?
+  if [ "${rc}" -eq 0 ]; then
     FansActive=1
     read_fan_mode FanBaseMode
     echo "Fan mode at start: ${FanBaseMode} (0=Full-speed/fullfan, 1=Cool/coolfan, 2=Quiet/quietfan)"
     start_fan2go "${FanBaseMode}"
+    Fan2goStarted=${SECONDS}
+  elif [ "${rc}" -eq 2 ]; then
+    cleanup
+    return 0
   else
     read_fan_mode FanBaseMode
   fi
@@ -854,10 +1034,16 @@ main() {
       NoFanTick=$(( NoFanTick + 1 ))
       if [ "${NoFanTick}" -ge 6 ]; then
         NoFanTick=0
-        if init_fans; then
+        init_fans
+        rc=$?
+        if [ "${rc}" -eq 0 ]; then
           FansActive=1
           read_fan_mode FanBaseMode
           start_fan2go "${FanBaseMode}"
+          Fan2goStarted=${SECONDS}
+        elif [ "${rc}" -eq 2 ]; then
+          cleanup
+          return 0
         else
           NoFanRetries=$(( NoFanRetries + 1 ))
           if [ "${NoFanRetries}" -ge "${NOFAN_MAX_RETRIES}" ]; then
@@ -869,6 +1055,43 @@ main() {
           fi
         fi
       fi
+      continue
+    fi
+
+    if [ -n "${FAN2GO_PID}" ] && [ ! -d "/proc/${FAN2GO_PID}" ]; then
+      wait "${FAN2GO_PID}" 2>/dev/null
+      rc=$?
+      FAN2GO_PID=""
+      stop_fan2go
+      fan2go_db_save
+      restore_all_pwm
+      [ $(( SECONDS - Fan2goStarted )) -ge 600 ] && Fan2goDeaths=0
+      Fan2goDeaths=$(( Fan2goDeaths + 1 ))
+      if [ "${Fan2goDeaths}" -ge "${FAN2GO_MAX_DEATHS}" ]; then
+        echo "arc-sensors: fan2go ended ${Fan2goDeaths} times in a row (last exit ${rc}), the board firmware keeps the fans."
+        cleanup
+        return 0
+      fi
+      echo "arc-sensors: fan2go ended (exit ${rc}), the fans are back with the board firmware; starting it again in 30s."
+      Fan2goRetryTick=6
+      continue
+    fi
+
+    if [ "${Fan2goRetryTick}" -gt 0 ]; then
+      Fan2goRetryTick=$(( Fan2goRetryTick - 1 ))
+      [ "${Fan2goRetryTick}" -eq 0 ] || continue
+      load_task
+      read_fan_mode FanBaseMode
+      discover_fans
+      if [ "${#FAN_CHANNELS[@]}" -eq 0 ]; then
+        echo "arc-sensors: no PWM fans left for fan control, the board firmware keeps them."
+        cleanup
+        return 0
+      fi
+      take_manual_control
+      save_fan_channels
+      start_fan2go "${FanBaseMode}"
+      Fan2goStarted=${SECONDS}
       continue
     fi
 
@@ -887,9 +1110,12 @@ main() {
       read_fan_mode FanBaseMode
       restore_excluded_pwm_enable
       discover_fans
+      # A fan taken off FAN_EXCLUDE is claimed here; the others are claimed already.
+      take_manual_control
       save_fan_channels
       generate_fan2go_config "${FanBaseMode}"
       restart_fan2go
+      Fan2goStarted=${SECONDS}
     fi
   done
 }
@@ -897,11 +1123,18 @@ main() {
 cleanup() {
   stop_fan2go
   fan2go_db_save
-  # Restore original PWM enable values saved in init_fans
-  for key in "${!PWM_ENABLE_ORIG[@]}"; do
-    [ -w "${key}" ] && echo "${PWM_ENABLE_ORIG[${key}]}" >"${key}" 2>/dev/null || true
-  done
+  # Every fan back to the firmware state take_manual_control noted.
+  restore_all_pwm
 }
+
+# ExecStopPost of sensors.service: runs after every end of the daemon, a clean stop as
+# much as a crash or kill -9, when none of its traps could run. Whatever is still on
+# file in PWM_ORIG_FILE goes back to the firmware; after a clean stop that is nothing.
+if [ "${1}" = "restore" ]; then
+  fan2go_db_save
+  restore_all_pwm
+  exit 0
+fi
 
 # HUP is deliberately not in this list. It is the reload signal (arc-control
 # sends it after saving curves), and main() installs its own HUP handler — but
