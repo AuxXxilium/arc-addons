@@ -78,6 +78,19 @@ PWM_FLOOR=77
 PWM_STATE_DIR="/run/arc-sensors"
 PWM_ORIG_FILE="${PWM_STATE_DIR}/pwm_orig"
 
+# Channels on which fan2go's analysis found no fan that turns ("unable to detect start
+# boundary, no spinning PWM found"), one fan_curve_key() per line. fan2go ends its
+# controller for such a fan and leaves the channel in manual mode at a fixed duty; it goes
+# back to the board firmware instead and stays out of fan2go's config. fan2go keeps no
+# measurement of it, so the next analysis is whenever the channel is in the config again:
+# the list is in /run, which makes that the next boot (or fan2go's database being gone,
+# when every fan is measured again), and a fan connected later is found then. A restart of
+# the service in between does not sweep the empty header again.
+NOFAN_FILE="${PWM_STATE_DIR}/nofan"
+# Set by watch_fan2go_pwm when it adds to NOFAN_FILE. The daemon hands the channel back on
+# its next tick, so pwm_enable and PWM_ORIG_FILE keep a single writer.
+NOFAN_FLAG="${PWM_STATE_DIR}/nofan.new"
+
 # Firmware guard. A chip's fans are left to the board firmware (no manual mode, one log
 # line, temperatures still shown) when its hwmon driver reported that it could not
 # coordinate with the firmware, whatever the board and chip:
@@ -223,6 +236,16 @@ fan_is_excluded() {
   for x in ${FAN_EXCLUDE}; do
     [ "${x}" = "${key}" ] && return 0
   done
+  return 1
+}
+
+# True if the given fan_curve_key() identifier is listed in NOFAN_FILE.
+fan_has_no_fan() {
+  local key="${1}" k
+  [ -f "${NOFAN_FILE}" ] || return 1
+  while IFS= read -r k; do
+    [ "${k}" = "${key}" ] && return 0
+  done <"${NOFAN_FILE}"
   return 1
 }
 
@@ -380,7 +403,7 @@ load_fan_channels() {
 }
 
 # Discover hwmon fans with a matching writable pwm channel, skipping any listed in
-# FAN_EXCLUDE (identified by fan_curve_key()). Populates FAN_CHANNELS array.
+# FAN_EXCLUDE or NOFAN_FILE (identified by fan_curve_key()). Populates FAN_CHANNELS array.
 # Requires FAN_EXCLUDE to already be loaded (call load_task first).
 #
 # RPM is deliberately not used as a liveness test. With BIOS fan-stop (Q-Fan and the
@@ -389,16 +412,21 @@ load_fan_channels() {
 # about whether it can be driven. A writable pwm channel is the thing that matters.
 discover_fans() {
   FAN_CHANNELS=()
+  # Without any database fan2go measures every fan again, so the channels it found no fan
+  # on get their analysis too.
+  [ -f "${NOFAN_FILE}" ] && [ ! -f "${FAN2GO_DB}" ] && [ ! -f "${FAN2GO_DB_DISK}" ] && rm -f "${NOFAN_FILE}"
   for HW in /sys/class/hwmon/hwmon*; do
     local IDX
     IDX="$(basename "${HW}" | sed 's/hwmon//')"
     hwmon_left_to_firmware "${IDX}" && continue
     for FAN in "${HW}"/fan[0-9]*_input; do
       [ -r "${FAN}" ] || continue
-      local FNUM
+      local FNUM KEY
       FNUM="$(basename "${FAN}" | sed 's/fan\([0-9]*\)_input/\1/')"
       [ -w "${HW}/pwm${FNUM}" ] || continue
-      fan_is_excluded "$(fan_curve_key "${IDX}" "${FNUM}")" && continue
+      KEY="$(fan_curve_key "${IDX}" "${FNUM}")"
+      fan_is_excluded "${KEY}" && continue
+      fan_has_no_fan "${KEY}" && continue
       FAN_CHANNELS+=("hwmon${IDX}/pwm${FNUM}")
     done
   done
@@ -579,6 +607,38 @@ restore_all_pwm() {
     done
     rm -f "${PWM_ORIG_FILE}"
   fi
+}
+
+# Give every claimed channel listed in NOFAN_FILE back to the firmware, one line each, and
+# drop it from FAN_CHANNELS. fan2go let go of it already: its controller for that fan ended
+# after the failed analysis. False when watch_fan2go_pwm has added nothing since last time.
+nofan_hand_back() {
+  [ -e "${NOFAN_FLAG}" ] || return 1
+  rm -f "${NOFAN_FLAG}"
+  local en idx num rpm chan keep=()
+  for en in "${!PWM_ENABLE_ORIG[@]}"; do
+    [[ "${en}" =~ hwmon([0-9]+)/pwm([0-9]+)_enable$ ]] || continue
+    idx="${BASH_REMATCH[1]}"
+    num="${BASH_REMATCH[2]}"
+    fan_has_no_fan "$(fan_curve_key "${idx}" "${num}")" || continue
+    rpm=0
+    read -r rpm 2>/dev/null <"/sys/class/hwmon/hwmon${idx}/fan${num}_input"
+    restore_pwm_channel "${en}"
+    # The analysis gives the same error when every duty it set read back as another one,
+    # so a fan that does turn is named as such.
+    if [ "${rpm:-0}" -gt 0 ] 2>/dev/null; then
+      echo "arc-sensors: $(hwmon_platform "${idx}") pwm${num} turns a fan at ${rpm} RPM that fan2go could not measure, the board firmware keeps it"
+    else
+      echo "arc-sensors: $(hwmon_platform "${idx}") pwm${num} has no fan that turns, the board firmware keeps it"
+    fi
+  done
+  for chan in "${FAN_CHANNELS[@]}"; do
+    [[ "${chan}" =~ ^hwmon([0-9]+)/pwm([0-9]+)$ ]] &&
+      fan_has_no_fan "$(fan_curve_key "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")" && continue
+    keep+=("${chan}")
+  done
+  FAN_CHANNELS=("${keep[@]}")
+  return 0
 }
 
 # What the chip reads back for each duty fan2go may write (PWM_FLOOR..255), as the
@@ -813,18 +873,23 @@ FAN2GO_LOG="/tmp/fan2go.log"
 # Uses two log patterns:
 #   "PWM settings of fan 'ID': Min M, Start S, Max X"  — after DB reuse
 #   "Fan ID: Analysis boundaries detected ... Start S, Max X" — after live sweep
+# A fan whose analysis found nothing turning ends its fan2go controller with
+#   "Something went wrong: fan ID: unable to detect start boundary, no spinning PWM found"
+# (about 40s after the start): it goes into NOFAN_FILE for the daemon to hand back, and
+# counts as seen.
 # Runs in background after fan2go starts; exits once all fans are seen or 120s timeout.
 watch_fan2go_pwm() {
   local log_offset="${1:-0}" conf="/etc/fan2go/startpwm.conf"
   local expected="${#FAN_CHANNELS[@]}" elapsed=0
+  local -A handed=()
 
   while [ "${elapsed}" -lt 120 ]; do
     sleep 3
     elapsed=$(( elapsed + 3 ))
     [ -f "${FAN2GO_LOG}" ] || continue
 
-    local tmp_conf="" seen=0
-    local -A start_map=() max_map=()
+    local tmp_conf="" seen=0 saved=0
+    local -A start_map=() max_map=() nofan_map=()
 
     while IFS= read -r line; do
       local fid
@@ -836,24 +901,42 @@ watch_fan2go_pwm() {
         fid="${BASH_REMATCH[1]}"
         start_map["${fid}"]="${BASH_REMATCH[2]}"
         max_map["${fid}"]="${BASH_REMATCH[3]}"
+      elif [[ "${line}" =~ Something\ went\ wrong:\ fan\ ([^:]+):\ unable\ to\ detect\ start\ boundary,\ no\ spinning\ PWM\ found ]]; then
+        nofan_map["${BASH_REMATCH[1]}"]=1
       fi
     done < <(tail -n +"$(( log_offset + 1 ))" "${FAN2GO_LOG}" 2>/dev/null)
 
     for chan in "${FAN_CHANNELS[@]}"; do
-      local hi fi fid
+      local hi ni fid
       hi="$(echo "${chan}" | sed 's/hwmon\([0-9]*\)\/.*/\1/')"
-      fi="$(echo "${chan}" | sed 's/.*pwm\([0-9]*\)/\1/')"
-      fid="fan_${hi}_${fi}"
+      ni="$(echo "${chan}" | sed 's/.*pwm\([0-9]*\)/\1/')"
+      fid="fan_${hi}_${ni}"
+      if [ -n "${nofan_map[${fid}]:-}" ]; then
+        if [ -z "${handed[${fid}]:-}" ]; then
+          handed["${fid}"]=1
+          local key
+          key="$(fan_curve_key "${hi}" "${ni}")"
+          mkdir -p "${PWM_STATE_DIR}"
+          fan_has_no_fan "${key}" || echo "${key}" >>"${NOFAN_FILE}"
+          : >"${NOFAN_FLAG}"
+        fi
+        seen=$(( seen + 1 ))
+        continue
+      fi
       local sp="${start_map[${fid}]:-}" mp="${max_map[${fid}]:-}"
       [ -n "${sp}" ] && [ -n "${mp}" ] || continue
       tmp_conf+="${fid}=${sp}:${mp}"$'\n'
       seen=$(( seen + 1 ))
+      saved=$(( saved + 1 ))
     done
 
     if [ "${seen}" -ge "${expected}" ]; then
-      mkdir -p /etc/fan2go
-      printf '%s' "${tmp_conf}" >"${conf}"
-      echo "Saved startPwm/maxPwm for ${seen} fan(s) to ${conf}"
+      # Only when it changed: /etc is on the disks, and a write there wakes them.
+      if [ "${saved}" -gt 0 ] && [ "$(cat "${conf}" 2>/dev/null)" != "${tmp_conf%$'\n'}" ]; then
+        mkdir -p /etc/fan2go
+        printf '%s' "${tmp_conf}" >"${conf}"
+        echo "Saved startPwm/maxPwm for ${saved} fan(s) to ${conf}"
+      fi
       break
     fi
   done
@@ -945,8 +1028,9 @@ init_fans() {
   load_task
 
   # Only the channels fan2go will drive are switched to manual: a pwm channel with no
-  # fan input, an excluded fan and a chip left to the firmware keep the firmware's
-  # control, instead of sitting in manual mode at a duty nobody adjusts.
+  # fan input, an excluded fan, a channel fan2go found no fan on and a chip left to the
+  # firmware keep the firmware's control, instead of sitting in manual mode at a duty
+  # nobody adjusts.
   discover_fans
 
   if [ "${#FAN_CHANNELS[@]}" -eq 0 ]; then
@@ -1146,6 +1230,14 @@ main() {
       continue
     fi
 
+    # A channel fan2go's analysis found no fan on goes back to the firmware; fan2go runs on
+    # for the others, and is not restarted: its next config leaves the channel out.
+    if nofan_hand_back && [ "${#FAN_CHANNELS[@]}" -eq 0 ]; then
+      echo "arc-sensors: no PWM fans left for fan control, the board firmware keeps them."
+      cleanup
+      return 0
+    fi
+
     if [ -n "${FAN2GO_PID}" ] && [ ! -d "/proc/${FAN2GO_PID}" ]; then
       wait "${FAN2GO_PID}" 2>/dev/null
       rc=$?
@@ -1211,6 +1303,8 @@ main() {
 cleanup() {
   stop_fan2go
   fan2go_db_save
+  # One line for a channel the watcher found no fan on just before the stop.
+  nofan_hand_back
   # Every fan back to the firmware state take_manual_control noted.
   restore_all_pwm
 }
