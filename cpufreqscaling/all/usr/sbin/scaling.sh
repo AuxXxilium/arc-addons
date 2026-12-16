@@ -69,11 +69,12 @@ want_governor() {
 CMDLINE_GOVERNOR="${GOVERNOR}"
 
 # Set at start, then checked every 10s for two minutes: acpi-cpufreq is a
-# module in DSM and can register after this service starts, and DSM's scemd
-# switches the governor to performance or powersave on its own early after
-# boot. scemd switches it again later too, when the disks wake from
-# hibernation, so after the first two minutes it is checked once a minute
-# for as long as the system runs. Reading sysfs touches no disk.
+# module in DSM and can register after this service starts. Then this ends
+# (exit 0: Restart=on-failure does not start it again). DSM's scemd no longer
+# switches the governor: with governor= on the command line the redpill LKM
+# hides the model's CPU frequency adjust from it, so scemd sets neither
+# performance at its start and on disk wake nor powersave on hibernation.
+# Reading sysfs touches no disk.
 for t in $(seq 0 10 120); do
   [ "${t}" -gt 0 ] && sleep 10
   GOVERNOR="$(want_governor)"
@@ -87,16 +88,8 @@ for t in $(seq 0 10 120); do
 done
 
 if all_cpus_set; then
-  echo "CPUFreqScaling: All CPUs set to ${GOVERNOR}, watching"
+  echo "CPUFreqScaling: All CPUs set to ${GOVERNOR}, done"
 else
-  echo "CPUFreqScaling: Not all CPUs took ${GOVERNOR} within 120s, retrying once a minute"
+  echo "CPUFreqScaling: Not all CPUs took ${GOVERNOR} within 120s, giving up"
 fi
-
-# Only a governor the kernel offers is set again: one it refuses would be
-# tried, and logged, every minute.
-while true; do
-  sleep 60
-  GOVERNOR="$(want_governor)"
-  grep -qw "${GOVERNOR}" /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null || continue
-  all_cpus_set || set_governor
-done
+exit 0
