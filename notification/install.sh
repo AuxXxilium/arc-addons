@@ -7,12 +7,14 @@
 #
 # Arc's notifications, a system addon: DSM's notification category for them,
 # and the daemon that sends DSM's address after boot, a loader release once a
-# day, and Arc Control's alerts - to DSM, a webhook and Discord. It took over
+# day, and Arc Control's alerts - to DSM, a webhook and nDesk (arc's relay delivers
+# there; on Discord only for an account that never came to nDesk, until
+# Discord notifications are removed). It took over
 # the notify addon (the category) and the updatenotify addon (the release
 # check).
 #
 # Where they go is notification.conf, set in Arc Control and kept by DSM, not
-# the loader's configuration: the loader's own webhook and Discord settings
+# the loader's configuration: the loader's own webhook and nDesk settings
 # are for its messages before DSM runs, and are not passed in here.
 
 if [ "${1}" = "late" ]; then

@@ -1,6 +1,6 @@
 version: 1
 name: notification
-description: "Arc notifications: DSM, webhook and Discord"
+description: "Arc notifications: DSM, webhook and nDesk"
 system: true
 beta: false
 all:
