@@ -161,6 +161,25 @@ _dash_reset() {
   done
 }
 
+# Load it87. When it found its chip but refused to bind because the
+# board's ACPI declares the chip's sensor ports as a region of its own (an
+# ACPI resource conflict, common on Gigabyte boards), load it again with
+# ignore_resource_conflict=1, so the sensors are shown. The firmware still
+# uses those ports, so the sensors addon then leaves these fans to the
+# board (it reads the setting in sysfs). Not when the command line already
+# decides it (it87.ignore_resource_conflict=, acpi_enforce_resources=):
+# the user's choice stands.
+_load_it87() {
+  /usr/sbin/modprobe it87 && return 0
+  grep -q '^it87 ' /proc/modules 2>/dev/null && return 0
+  grep -qE '(^| )(it87\.ignore_resource_conflict|acpi_enforce_resources)=' /proc/cmdline 2>/dev/null && return 1
+  _L="$(dmesg 2>/dev/null | tail -n 50)"
+  echo "${_L}" | grep -q 'it87: Found ' || return 1
+  echo "${_L}" | grep -q 'conflicts with OpRegion' || return 1
+  /usr/sbin/modprobe it87 ignore_resource_conflict=1 || return 1
+  echo "eudev: it87: the sensor ports are an ACPI region of the board, loaded with ignore_resource_conflict=1; fan control stays with the board"
+}
+
 # Thunderbolt / USB4 devices: approve every one as it appears. The kernel only
 # connects a device's PCIe tunnel (an NVMe or SATA enclosure, a TB3 dock's own
 # USB controller) once userspace writes 1 to its "authorized"; a PC does that
@@ -403,6 +422,10 @@ EOF
              adt7462 adt7470 adt7475 adm1021 adm1025 adm1026 adm1031 adm9240 \
              lm63 lm75 lm77 lm78 lm80 lm85 lm90 lm95245 max6639 \
              asus_atk0110; do
+      if [ "${I}" = "it87" ]; then
+        _load_it87 || true
+        continue
+      fi
       /usr/sbin/modprobe "${I}" || true
     done
   else
