@@ -1,6 +1,7 @@
 version: 1
 name: blockupdate
 description: "Block all automatic DSM update"
+category: system
 system: false
 beta: false
 all:

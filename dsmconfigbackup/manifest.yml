@@ -1,6 +1,7 @@
 version: 1
 name: dsmconfigbackup
 description: "Automatically backup Systemconfig Settings to the Bootloader Disk (p3/backup) at Bootup and Shutdown"
+category: system
 system: false
 beta: false
 all:

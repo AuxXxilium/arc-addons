@@ -1,6 +1,7 @@
 version: 1
 name: dbgutils
 description: "Binaries to facilitate debug in the junior mode"
+category: tools
 system: false
 beta: false
 all:

@@ -1,6 +1,7 @@
 version: 1
 name: disks
 description: "Config disks related setting"
+category: storage
 system: true
 beta: false
 all:

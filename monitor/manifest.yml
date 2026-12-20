@@ -1,6 +1,7 @@
 version: 1
 name: monitor
 description: "Monitor Power Management (Only for supported graphics card drivers)."
+category: hardware
 system: false
 beta: true
 all:

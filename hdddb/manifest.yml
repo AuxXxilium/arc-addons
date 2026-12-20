@@ -1,6 +1,7 @@
 version: 1
 name: hdddb
 description: "Add Disks to DSM DiskDB, enable M.2 Volume and bypass Memory Limitation"
+category: storage
 system: false
 beta: false
 all:

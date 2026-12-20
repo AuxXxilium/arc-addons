@@ -1,6 +1,7 @@
 version: 1
 name: smartctl
 description: "Fix SMART information for HBA devices."
+category: storage
 system: false
 beta: true
 all:

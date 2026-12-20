@@ -1,6 +1,7 @@
 version: 1
 name: localrss
 description: "rss for bootloader pat"
+category: system
 system: true
 beta: false
 all:

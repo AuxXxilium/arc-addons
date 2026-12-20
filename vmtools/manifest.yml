@@ -1,6 +1,7 @@
 version: 1
 name: vmtools
 description: "qemu-ga & open-vm-tools (replacement for apps)"
+category: tools
 system: false
 beta: false
 all:

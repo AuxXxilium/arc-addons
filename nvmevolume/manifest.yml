@@ -1,6 +1,7 @@
 version: 1
 name: nvmevolume
 description: "Enable M.2 as Volume (for non supported Models)"
+category: storage
 system: false
 beta: false
 all:

@@ -1,6 +1,7 @@
 version: 1
 name: redpill
 description: "Delay redpill for Linux 5.10.x"
+category: system
 system: true
 beta: false
 all:

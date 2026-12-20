@@ -1,6 +1,7 @@
 version: 1
 name: storagepanel
 description: "Automated Storagepanel selection - Modify in Arc DSM Options"
+category: storage
 system: false
 beta: false
 all:

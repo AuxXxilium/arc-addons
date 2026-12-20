@@ -1,6 +1,7 @@
 version: 1
 name: remotefs
 description: "Allow remote NFS/CIFS shared folder be used in VideoStation, AudioStation and PhotoStation"
+category: storage
 system: false
 beta: false
 all:

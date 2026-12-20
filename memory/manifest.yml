@@ -1,6 +1,7 @@
 version: 1
 name: memory
 description: "Remove Memory limitation"
+category: system
 system: false
 beta: true
 all:

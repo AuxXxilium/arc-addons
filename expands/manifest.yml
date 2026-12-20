@@ -1,6 +1,7 @@
 version: 1
 name: expands
 description: "Updated usb.map, ca-certificates.crt and more"
+category: system
 system: false
 beta: false
 all:

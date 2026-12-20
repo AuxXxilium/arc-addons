@@ -1,6 +1,7 @@
 version: 1
 name: acpid
 description: "Daemon for delivering ACPI events (Powerbutton, etc.)"
+category: hardware
 system: false
 beta: false
 all:

@@ -1,6 +1,7 @@
 version: 1
 name: setrootpw
 description: "Set root password and enable ssh/sftp. The password is set in the loader (addon menu); only its hash is kept, and DSM takes it on the next boot"
+category: system
 system: false
 beta: false
 all:

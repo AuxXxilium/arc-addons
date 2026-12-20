@@ -1,6 +1,7 @@
 version: 1
 name: beep
 description: "Beep at startup and shutdown (requires motherboard with buzzer)"
+category: hardware
 system: false
 beta: false
 all:

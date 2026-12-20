@@ -1,6 +1,7 @@
 version: 1
 name: cpufreqscaling
 description: "Enable CPU Freqscaling for DSM - Modify in Arc DSM Options"
+category: hardware
 system: false
 beta: false
 all:

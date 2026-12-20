@@ -1,6 +1,7 @@
 version: 1
 name: addincards
 description: "Add support for Synology Addin Cards (e.g. E10Mxx / M2Dxx / NIC cards) on unsupported models"
+category: hardware
 system: false
 beta: false
 all:

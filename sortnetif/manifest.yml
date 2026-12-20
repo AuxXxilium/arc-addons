@@ -1,6 +1,7 @@
 version: 1
 name: sortnetif
 description: "Sort network interface names: sorted by busid"
+category: network
 system: true
 beta: false
 all:

@@ -1,6 +1,7 @@
 version: 1
 name: nvmecache
 description: "Enable M.2 as Cache (for DS918+ RS1619xs+ DS1019+ DS1621xs+)"
+category: storage
 system: false
 beta: false
 all:

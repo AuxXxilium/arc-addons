@@ -1,6 +1,7 @@
 version: 1
 name: reducelogs
 description: "Reduce DSM log spam"
+category: system
 system: false
 beta: false
 all:

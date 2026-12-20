@@ -1,6 +1,7 @@
 version: 1
 name: cpuinfo
 description: "Add real CPU Information to DSM System"
+category: hardware
 system: false
 beta: false
 all:

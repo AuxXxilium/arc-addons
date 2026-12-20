@@ -1,6 +1,7 @@
 version: 1
 name: revert
 description: "Revert all Modifications"
+category: system
 system: true
 beta: false
 all:

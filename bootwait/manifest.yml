@@ -1,6 +1,7 @@
 version: 1
 name: bootwait
 description: "Boot process waits until boot device (`/dev/synoboot`) and PCIe Device are available"
+category: system
 system: false
 beta: false
 all:

@@ -1,6 +1,7 @@
 version: 1
 name: ledcontrol
 description: "Add Ugreen Ledcontrol to DSM (requires sensors)"
+category: hardware
 system: false
 beta: true
 all:
