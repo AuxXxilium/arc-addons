@@ -125,6 +125,9 @@ FIRST_NAME=""; FIRST_CLOCK=""; FIRST_MEMORY=""
 for CARDN in /sys/class/drm/card[0-9]*; do
   [ -d "${CARDN}" ] || continue
   case "${CARDN##*/}" in *-*) continue ;; esac          # skip connector nodes (card0-DP-1)
+  # An SR-IOV virtual function (Intel GPU sharing) is a share of the card
+  # above it, not a GPU of its own: Info Center listed the card once per VF.
+  [ -e "${CARDN}/device/physfn" ] && continue
   DRV="$(awk -F= '/^DRIVER=/{print $2}' "${CARDN}/device/uevent" 2>/dev/null)"
   case "${DRV}" in nvidia|nvidia-drm) continue ;; esac
   PCIDN="$(awk -F= '/PCI_SLOT_NAME/ {print $2}' "${CARDN}/device/uevent" 2>/dev/null)"
