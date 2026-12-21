@@ -47,6 +47,31 @@ FANMODE=""
 # BIOS/hardware automatic control instead of fan2go. Set via FAN_EXCLUDE in the DB task.
 FAN_EXCLUDE=""
 
+# The temperature a fan follows, per fan: SENSOR_<key> in the DB task, <key> as in
+# fan_curve_key(). Without one a fan follows the CPU (find_cpu_temp_sensor), as every fan
+# did before this setting existed. Arc Control's Fans page writes these values:
+#   cpu                       the CPU
+#   hw <chip> <device> <N>    temp<N>_input of the hwmon chip named <chip> whose device
+#                             link ends in <device> ("-" for a chip without one); by name
+#                             and device, as the hwmonX numbers can change between boots
+#   disks [<disk>...]         the hottest of these disks, all of them when none is named
+# A value that does not fit, or a sensor that is not there (any more), is the CPU.
+SENSOR_SPEC_RE='^(cpu|hw [A-Za-z0-9_-]+ [A-Za-z0-9_.:-]+ [0-9]+|disks( [A-Za-z0-9]+)*)$'
+
+# Disk temperatures as Arc Control's collector read them, once a minute: a line
+# "t <epoch>", then "<disk> <degrees C>" or "<disk> asleep". The collector asks a sleeping
+# disk nothing, so a fan that follows disks never wakes one; that is also why a disk's own
+# drivetemp hwmon is never a sensor here (each read of it is a command to the disk).
+# Older than DISK_TEMPS_MAXAGE seconds or missing (Arc Control not installed, collector
+# stopped): those fans follow the CPU until readings come again.
+DISK_TEMPS_FILE="/tmp/arc-control/disktemps"
+DISK_TEMPS_MAXAGE=300
+# Fans that follow disks: <key> -> the disks (empty = all), and the curve's lowest
+# temperature, which a fan whose disks all sleep is given. Set by generate_fan2go_config.
+declare -A DISK_FANS=() DISK_FAN_MIN=()
+CPU_TEMP_PATH=""
+DISK_TEMPS_WARNED=0
+
 ESYNOSCHEDULER_DB="/usr/syno/etc/esynoscheduler/esynoscheduler.db"
 FAN2GO_CONF="/etc/fan2go/fan2go.yaml"
 FAN2GO_BIN="/usr/sbin/fan2go"
@@ -264,6 +289,90 @@ curve_for_fan_key() {
   fi
 }
 
+# The fan's SENSOR_<key> setting (see SENSOR_SPEC_RE), "cpu" without a usable one.
+fan_sensor_spec() {
+  local -n _spec="SENSOR_${1}"
+  if [[ "${_spec:-}" =~ ${SENSOR_SPEC_RE} ]]; then
+    echo "${_spec}"
+  else
+    echo "cpu"
+  fi
+}
+
+# The device a hwmon chip sits on, as SENSOR_<key> names it: the last part of its
+# device link, "-" without one. Arc Control's getFanCurves.cgi names them the same way.
+hwmon_device_id() {
+  local d
+  [ -e "${1}/device" ] || { echo "-"; return; }
+  d="$(readlink -f "${1}/device" 2>/dev/null)"
+  d="${d##*/}"
+  echo "${d:--}"
+}
+
+# <chip> <device> <N> -> the path of that temperature input, or false. A disk's
+# drivetemp is never one: each read of it is a command to the disk.
+resolve_hw_sensor() {
+  local chip="${1}" dev="${2}" n="${3}" HW
+  [ "${chip}" = "drivetemp" ] && return 1
+  for HW in /sys/class/hwmon/hwmon*; do
+    [ "$(cat "${HW}/name" 2>/dev/null)" = "${chip}" ] || continue
+    [ "$(hwmon_device_id "${HW}")" = "${dev}" ] || continue
+    [ -r "${HW}/temp${n}_input" ] || continue
+    echo "${HW}/temp${n}_input"
+    return 0
+  done
+  return 1
+}
+
+# Writes, for every fan that follows disks, the hottest of its disks into the file
+# fan2go reads as that fan's sensor (millidegrees, like a hwmon input). The values
+# come from Arc Control's collector (DISK_TEMPS_FILE), never from the disks: a disk
+# asleep stays asleep. All of a fan's disks asleep: the curve's lowest temperature,
+# so the fan turns at its lowest point. No current readings: the CPU's temperature,
+# what the fan followed before.
+update_disk_sensors() {
+  [ "${#DISK_FANS[@]}" -gt 0 ] || return 0
+  local -A dt=()
+  local t=0 now n v key list best d out f fresh=0
+  now="$(date +%s)"
+  if [ -r "${DISK_TEMPS_FILE}" ]; then
+    while read -r n v; do
+      [ -n "${n}" ] || continue
+      if [ "${n}" = "t" ]; then t="${v}"; else dt["${n}"]="${v}"; fi
+    done <"${DISK_TEMPS_FILE}"
+  fi
+  [[ "${t}" =~ ^[0-9]+$ ]] && [ $(( now - t )) -le "${DISK_TEMPS_MAXAGE}" ] && fresh=1
+  if [ "${fresh}" -eq 1 ]; then
+    [ "${DISK_TEMPS_WARNED}" -eq 1 ] && echo "arc-sensors: disk temperatures from Arc Control are current again, the fans set to disks follow them."
+    DISK_TEMPS_WARNED=0
+  elif [ "${DISK_TEMPS_WARNED}" -eq 0 ]; then
+    echo "arc-sensors: no current disk temperatures from Arc Control (${DISK_TEMPS_FILE}), the fans set to disks follow the CPU meanwhile."
+    DISK_TEMPS_WARNED=1
+  fi
+  for key in "${!DISK_FANS[@]}"; do
+    list="${DISK_FANS[${key}]}"
+    [ -n "${list// /}" ] || list="${!dt[*]}"
+    best=""
+    for d in ${list}; do
+      v="${dt[${d}]:-}"
+      [[ "${v}" =~ ^[0-9]+$ ]] || continue
+      { [ -z "${best}" ] || [ "${v}" -gt "${best}" ]; } && best="${v}"
+    done
+    if [ "${fresh}" -ne 1 ]; then
+      out="$(cat "${CPU_TEMP_PATH}" 2>/dev/null)"
+      [[ "${out}" =~ ^[0-9]+$ ]] || out=$(( ${DISK_FAN_MIN[${key}]:-0} * 1000 ))
+    elif [ -n "${best}" ]; then
+      out=$(( best * 1000 ))
+    else
+      out=$(( ${DISK_FAN_MIN[${key}]:-0} * 1000 ))
+    fi
+    f="${PWM_STATE_DIR}/disks_${key}"
+    [ "$(cat "${f}" 2>/dev/null)" = "${out}" ] && continue
+    mkdir -p "${PWM_STATE_DIR}"
+    printf '%s\n' "${out}" >"${f}.tmp" && mv -f "${f}.tmp" "${f}"
+  done
+}
+
 # Read CURVE_MIN/MID/MAX (+ any per-fan CURVE_*_<key> overrides) from esynoscheduler DB task.
 load_task() {
   CURVE_MIN="${DEFCURVE_MIN}"
@@ -274,7 +383,8 @@ load_task() {
 
   # Clear per-fan overrides from any previous load so removed/renamed entries don't linger.
   local _stale
-  for _stale in $(compgen -v -X '!CURVE_MIN_*'; compgen -v -X '!CURVE_MID_*'; compgen -v -X '!CURVE_MAX_*'); do
+  for _stale in $(compgen -v -X '!CURVE_MIN_*'; compgen -v -X '!CURVE_MID_*'; compgen -v -X '!CURVE_MAX_*'; compgen -v -X '!SENSOR_*'); do
+    [ "${_stale}" = "SENSOR_SPEC_RE" ] && continue
     unset "${_stale}"
   done
 
@@ -291,6 +401,10 @@ load_task() {
       case "${_line}" in
         ''|'#'*) continue ;;
         CURVE_MIN=*|CURVE_MID=*|CURVE_MAX=*|CURVE_MIN_*=*|CURVE_MID_*=*|CURVE_MAX_*=*|FAN_EXCLUDE=*|FANMODE=*) ;;
+        # Only a plain SENSOR_<key>="..." line: the key part must be a name, so the
+        # eval cannot reach SENSOR_SPEC_RE or anything but a fan's own setting.
+        SENSOR_SPEC_RE=*) continue ;;
+        SENSOR_[A-Za-z0-9]*=*) [[ "${_line}" =~ ^SENSOR_[A-Za-z0-9_]+=\"[A-Za-z0-9_.:\ -]*\"$ ]] || { echo "arc-sensors: ignoring malformed fan sensor line: ${_line}" >&2; continue; } ;;
         *) continue ;;
       esac
       if ! eval "${_line}" 2>/dev/null; then
@@ -353,6 +467,10 @@ CURVE_MAX="'"${CURVE_MAX}"'"
 # Optional exclusion list — space-separated "<chip>_pwm<N>" keys (same <key> as above) to
 # leave under BIOS/hardware automatic control instead of fan2go, e.g.:
 #FAN_EXCLUDE="'"$(fan_exclude_example)"'"
+#
+# Optional temperature per fan - SENSOR_<key> (same <key> as above); without one a fan
+# follows the CPU. Set in arc-control: cpu, "hw <chip> <device> <N>" (a hwmon sensor) or
+# "disks [<disk>...]" (the hottest of these disks, read without waking a sleeping one).
 '
 
   sqlite3 "${ESYNOSCHEDULER_DB}" <<EOF
@@ -754,6 +872,41 @@ generate_fan2go_config() {
   CPU_HW_IDX="$(echo "${CPU_SENSOR}" | sed 's/hwmon\([0-9]*\)\/.*/\1/')"
   CPU_TEMP_IDX="$(echo "${CPU_SENSOR}" | sed 's/.*temp\([0-9]*\)_input/\1/')"
   CPU_PLATFORM="$(hwmon_platform "${CPU_HW_IDX}")"
+  CPU_TEMP_PATH="/sys/class/hwmon/${CPU_SENSOR}"
+
+  # The sensor each fan's curve follows (SENSOR_<key>, see SENSOR_SPEC_RE): cpu_temp,
+  # as before, unless the fan is set to another one. Those are file sensors: a hwmon
+  # input read by its path (fan2go's hwmon sensor goes by platform name, which two
+  # chips of one kind share), or the file update_disk_sensors keeps for disks.
+  local -A FAN_SENSOR_ID=() FILE_SENSORS=()
+  DISK_FANS=()
+  DISK_FAN_MIN=()
+  local _chan _hi _fi _key _spec _sid _path _chip _dev _n
+  for _chan in "${FAN_CHANNELS[@]}"; do
+    _hi="$(echo "${_chan}" | sed 's/hwmon\([0-9]*\)\/.*/\1/')"
+    _fi="$(echo "${_chan}" | sed 's/.*pwm\([0-9]*\)/\1/')"
+    _key="$(fan_curve_key "${_hi}" "${_fi}")"
+    _spec="$(fan_sensor_spec "${_key}")"
+    _sid="cpu_temp"
+    case "${_spec}" in
+      hw\ *)
+        read -r _ _chip _dev _n <<<"${_spec}"
+        if _path="$(resolve_hw_sensor "${_chip}" "${_dev}" "${_n}")"; then
+          _sid="hw_$(printf '%s' "${_path#/sys/class/hwmon/}" | tr -c 'A-Za-z0-9' '_')"
+          FILE_SENSORS["${_sid}"]="${_path}"
+        else
+          echo "arc-sensors: ${_key}: temperature sensor '${_spec}' not found, the fan follows the CPU" >&2
+        fi
+        ;;
+      disks*)
+        _sid="disks_${_key}"
+        DISK_FANS["${_key}"]="${_spec#disks}"
+        FILE_SENSORS["${_sid}"]="${PWM_STATE_DIR}/disks_${_key}"
+        ;;
+    esac
+    FAN_SENSOR_ID["${_key}"]="${_sid}"
+    [ "${_sid}" = "cpu_temp" ] || echo "Fan ${_key} follows ${_spec}"
+  done
 
   # Load persisted startPwm:maxPwm values learned by fan2go during training
   local -A FAN_LEARNED_START=() FAN_LEARNED_MAX=()
@@ -825,13 +978,32 @@ YAML
 YAML
     done
 
-    cat <<YAML
-
-sensors:
+    # cpu_temp only where a fan follows it: fan2go warns about a sensor no curve uses.
+    echo
+    echo "sensors:"
+    local _k _cpu_used=0
+    for _k in "${!FAN_SENSOR_ID[@]}"; do
+      [ "${FAN_SENSOR_ID[${_k}]}" = "cpu_temp" ] && _cpu_used=1
+    done
+    if [ "${_cpu_used}" -eq 1 ] || [ "${#FILE_SENSORS[@]}" -eq 0 ]; then
+      cat <<YAML
   - id: cpu_temp
     hwmon:
       platform: "${CPU_PLATFORM}"
       channel: ${CPU_TEMP_IDX}
+YAML
+    fi
+
+    local _fs
+    for _fs in "${!FILE_SENSORS[@]}"; do
+      cat <<YAML
+  - id: ${_fs}
+    file:
+      path: "${FILE_SENSORS[${_fs}]}"
+YAML
+    done
+
+    cat <<YAML
 
 curves:
 YAML
@@ -851,11 +1023,12 @@ YAML
       if [ -n "${start_pwm}" ] && [ "${start_pwm}" -ge 30 ] 2>/dev/null && [ "${curve_min}" -lt "${start_pwm}" ] 2>/dev/null; then
         curve_min="${start_pwm}"
       fi
+      [ -n "${DISK_FANS[${key}]+x}" ] && DISK_FAN_MIN["${key}"]="${_mintemp}"
 
       cat <<YAML
   - id: "curve_${hw_idx}_${fan_idx}"
     linear:
-      sensor: cpu_temp
+      sensor: ${FAN_SENSOR_ID[${key}]:-cpu_temp}
       steps:
         ${_mintemp}: ${curve_min}
         ${_midtemp}: ${_pwm_mid}
@@ -870,6 +1043,9 @@ fanController:
   tempRollingWindowSize: 5
 YAML
   } >"${FAN2GO_CONF}"
+
+  # fan2go reads the disk files from its start: they must hold a value by then.
+  update_disk_sensors
 }
 
 FAN2GO_PID=""
@@ -1172,7 +1348,7 @@ read_fan_mode() {
 }
 
 main() {
-  local FanBaseMode="" FansActive=0 NoFanTick=0 NoFanRetries=0
+  local FanBaseMode="" FansActive=0 NoFanTick=0 NoFanRetries=0 DiskTick=0
 
   # hwmon/pwm nodes can show up after this service starts (driver load ordering), so the
   # first look can legitimately come up empty. Retry every 6 ticks (30s) for ~5 minutes,
@@ -1236,6 +1412,14 @@ main() {
         fi
       fi
       continue
+    fi
+
+    # Fans set to disks: their sensor files every 30s, from Arc Control's collector,
+    # which reads the disks once a minute.
+    DiskTick=$(( DiskTick + 1 ))
+    if [ "${DiskTick}" -ge 6 ]; then
+      DiskTick=0
+      update_disk_sensors
     fi
 
     # A channel fan2go's analysis found no fan on goes back to the firmware; fan2go runs on
