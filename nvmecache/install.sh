@@ -17,7 +17,10 @@ fi
 if [ "${1}" = "patches" ]; then
   echo "Installing addon nvmecache - ${1}"
 
-  BOOTDISK_PART3_PATH="$(/sbin/blkid -L ARC3 2>/dev/null)"
+  # /dev/synoboot is the disk DSM was started from; the label is on every
+  # other loader disk too (an old stick, a copy), and blkid picks any of them.
+  BOOTDISK_PART3_PATH="/dev/synoboot3"
+  [ -b "${BOOTDISK_PART3_PATH}" ] || BOOTDISK_PART3_PATH="$(/sbin/blkid -L ARC3 2>/dev/null)"
   if [ -n "${BOOTDISK_PART3_PATH}" ]; then
     BOOTDISK_PART3_MAJORMINOR="$(stat -c '%t:%T' "${BOOTDISK_PART3_PATH}" | awk -F: '{printf "%d:%d", strtonum("0x" $1), strtonum("0x" $2)}')"
     BOOTDISK_PART3="$(awk -F= '/DEVNAME/ {print $2}' "/sys/dev/block/${BOOTDISK_PART3_MAJORMINOR}/uevent" 2>/dev/null)"
