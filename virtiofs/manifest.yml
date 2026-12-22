@@ -6,7 +6,7 @@ system: false
 beta: true
 all:
   install-script: "install.sh"
-  copy: ""
+  copy: "all"
 apollolake: false
 broadwell: false
 broadwellnk: false
