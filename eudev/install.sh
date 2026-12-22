@@ -521,6 +521,14 @@ elif [ "${1}" = "late" ]; then
       mkdir -p "${KEEP}" /tmp/eudev.bak
       tar -zxf "${MODBAK}" -C /tmp/eudev.bak 2>/dev/null || true
       (cd "${MODDIR}" 2>/dev/null && find . -type f -name '*.ko' | sed 's|^\./||') | while read -r F; do
+        # An empty .ko is no package's module: it is one of these files cut
+        # off by a power loss or reset while they were written (the restore
+        # and the copy below write a few hundred of them on every boot, with
+        # no sync). Kept, it was put back over the backup's good copy on
+        # every later boot, for good: dm-mod.ko empty, no device-mapper, the
+        # volume not mounted, every package on it broken (seen in a DSM VM
+        # reset while it started). Left to the restore, it is DSM's again.
+        [ -s "${MODDIR}/${F}" ] || continue
         SUM="$("${MD5SUM}" "${MODDIR}/${F}" 2>/dev/null | cut -d' ' -f1)"
         [ -n "${SUM}" ] || continue
         grep -qxF "${SUM} ${F}" "${MODADDED}" && continue
