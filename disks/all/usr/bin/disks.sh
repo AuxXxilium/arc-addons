@@ -450,6 +450,75 @@ checkAlldisk() {
 
 }
 
+# Where a disk is connected, as the loader writes it into loaderport= (its
+# hwscan.LoaderPort): <PCI address of the controller>/ata<port, from 0>:<target>:<lun>,
+# /scsi<channel>:<target>:<lun> or /nvme<namespace>. ${1}: its name in /sys/block.
+_disk_port() {
+  _DP="$(readlink -f "/sys/block/${1}" 2>/dev/null)"
+  case "${_DP}" in '' | */usb*) return 0 ;; esac
+  _DP_PCI="$(echo "${_DP}" | tr '/' '\n' | grep -E '^[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$' | tail -1)"
+  [ -n "${_DP_PCI}" ] || return 0
+  case "${1}" in
+    nvme*n*) echo "${_DP_PCI}/nvme${1##*n}"; return 0 ;;
+  esac
+  _DP_SC="$(echo "${_DP}" | tr '/' '\n' | grep -E '^[0-9]+:[0-9]+:[0-9]+:[0-9]+$' | tail -1)"
+  [ -n "${_DP_SC}" ] || return 0
+  _DP_SC="${_DP_SC#*:}"
+  _DP_ATA="$(echo "${_DP}" | tr '/' '\n' | grep -E '^ata[0-9]+$' | tail -1)"
+  if [ -z "${_DP_ATA}" ]; then
+    echo "${_DP_PCI}/scsi${_DP_SC}"
+    return 0
+  fi
+  # The ata numbers follow the order the controllers were probed in; the
+  # place among this controller's own does not.
+  _DP_I=0
+  for _DP_E in $(ls "${_DP%%/${_DP_ATA}/*}" 2>/dev/null | sed -n 's/^ata\([0-9][0-9]*\)$/\1/p' | sort -n); do
+    [ "ata${_DP_E}" = "${_DP_ATA}" ] && { echo "${_DP_PCI}/ata${_DP_I}:${_DP_SC#*:}"; return 0; }
+    _DP_I=$((_DP_I + 1))
+  done
+}
+
+# The disk DSM was started from, in BOOTDISK. The ARC3 label is on every
+# other loader disk too (an old stick, a copy), so it comes last:
+# 1. the one the kernel calls synoboot (USB, and SATA on 4.x);
+# 2. loaderport=, where the loader says its disk is connected: on 5.x a
+#    SATA, SCSI or NVMe loader is an ordinary disk to the kernel;
+# 3. the nodes there, then the label. With several disks that have it and
+#    none of the above yet, the kernel may still be at the USB stick.
+_find_bootdisk() {
+  _BD_PORT="$(tr ' ' '\n' </proc/cmdline 2>/dev/null | sed -n 's/^loaderport=//p' | tail -1)"
+  _BD_TRY=0
+  while :; do
+    if [ -d /sys/block/synoboot/synoboot3 ]; then
+      BOOTDISK=synoboot
+      return 0
+    fi
+    if [ -n "${_BD_PORT}" ]; then
+      for _BD in /sys/block/sata* /sys/block/sas* /sys/block/sd* /sys/block/nvme*; do
+        [ -e "${_BD}" ] || continue
+        _BD="${_BD##*/}"
+        [ "$(_disk_port "${_BD}")" = "${_BD_PORT}" ] || continue
+        [ -d "/sys/block/${_BD}/${_BD}3" ] || [ -d "/sys/block/${_BD}/${_BD}p3" ] || continue
+        BOOTDISK="${_BD}"
+        return 0
+      done
+    elif [ "$(/sbin/blkid 2>/dev/null | grep -c 'LABEL="ARC3"')" -lt 2 ]; then
+      break
+    fi
+    [ -b /dev/synoboot3 ] && break
+    [ "${_BD_TRY}" -lt 15 ] || { _log "the loader disk is not where the loader says (${_BD_PORT:-no loaderport}); taken by its label"; break; }
+    _BD_TRY=$((_BD_TRY + 1))
+    sleep 1
+  done
+  BOOTDISK_PART3_PATH="/dev/synoboot3"
+  [ -b "${BOOTDISK_PART3_PATH}" ] || BOOTDISK_PART3_PATH="$(/sbin/blkid -L ARC3 2>/dev/null)"
+  [ -n "${BOOTDISK_PART3_PATH}" ] || return 0
+  BOOTDISK_PART3_MAJORMINOR="$(stat -c '%t:%T' "${BOOTDISK_PART3_PATH}" | awk -F: '{printf "%d:%d", strtonum("0x" $1), strtonum("0x" $2)}')"
+  BOOTDISK_PART3="$(awk -F= '/DEVNAME/ {print $2}' "/sys/dev/block/${BOOTDISK_PART3_MAJORMINOR}/uevent" 2>/dev/null)"
+  [ -n "${BOOTDISK_PART3}" ] && BOOTDISK="$(basename "$(dirname /sys/block/*/${BOOTDISK_PART3} 2>/dev/null)" 2>/dev/null)"
+  return 0
+}
+
 checkSynoboot() {
   if [ ! -b /dev/synoboot ] || [ ! -b /dev/synoboot1 ] || [ ! -b /dev/synoboot2 ] || [ ! -b /dev/synoboot3 ]; then
     [ -z "${BOOTDISK}" ] && return
@@ -1137,19 +1206,9 @@ fi
 
 [ -z "$(/sbin/blkid -L ARC3 2>/dev/null)" ] && checkAlldisk
 
-# /dev/synoboot is the disk DSM was started from; the label is on every
-# other loader disk too (an old stick, a copy), and blkid picks any of them.
-BOOTDISK_PART3_PATH="/dev/synoboot3"
-[ -b "${BOOTDISK_PART3_PATH}" ] || BOOTDISK_PART3_PATH="$(/sbin/blkid -L ARC3 2>/dev/null)"
-if [ -n "${BOOTDISK_PART3_PATH}" ]; then
-  BOOTDISK_PART3_MAJORMINOR="$(stat -c '%t:%T' "${BOOTDISK_PART3_PATH}" | awk -F: '{printf "%d:%d", strtonum("0x" $1), strtonum("0x" $2)}')"
-  BOOTDISK_PART3="$(awk -F= '/DEVNAME/ {print $2}' "/sys/dev/block/${BOOTDISK_PART3_MAJORMINOR}/uevent" 2>/dev/null)"
-fi
-
-if [ -n "${BOOTDISK_PART3}" ]; then
-  BOOTDISK="$(basename "$(dirname /sys/block/*/${BOOTDISK_PART3} 2>/dev/null)" 2>/dev/null)"
-  BOOTDISK_PHYSDEVPATH="$(awk -F= '/PHYSDEVPATH/ {print $2}' "/sys/block/${BOOTDISK}/uevent" 2>/dev/null)"
-fi
+BOOTDISK=""
+_find_bootdisk
+[ -n "${BOOTDISK}" ] && BOOTDISK_PHYSDEVPATH="$(awk -F= '/PHYSDEVPATH/ {print $2}' "/sys/block/${BOOTDISK}/uevent" 2>/dev/null)"
 
 if [ -n "${BOOTDISK}" ]; then
   BOOTDISK_PCIEPATH="$(grep 'pciepath' /sys/block/${BOOTDISK}/device/syno_block_info 2>/dev/null | cut -d'=' -f2)"
