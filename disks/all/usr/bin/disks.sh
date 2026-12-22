@@ -697,14 +697,8 @@ dtModel() {
     done <"${SLOTS}.s"
     rm -f "${SLOTS}.q" "${SLOTS}.s"
 
-    # NVMe. PAS7700 (epyc7003ntb) maps it as storage - an internal_slot@ with
-    # an nvme { } child - so those continue the internal_slot@ numbering of the
-    # passes above; restarting at 0 would emit duplicate node names in a mixed
-    # SATA+NVMe tree. Everywhere else NVMe is cache: nvme_slot@ numbered from 1,
-    # each with a power_limit entry.
-    _NVME_STORAGE=false
-    echo "${UNIQUE}" | grep -q 'epyc7003ntb' && _NVME_STORAGE=true
-    [ "${_NVME_STORAGE}" = true ] || COUNT=0
+    # NVMe is cache: nvme_slot@ numbered from 1, each with a power_limit entry.
+    COUNT=0
     POWER_LIMIT=""
     for F in $(LC_ALL=C printf '%s\n' /sys/block/nvme* | sort -V); do
       [ ! -e "${F}" ] && continue
@@ -723,17 +717,6 @@ dtModel() {
       # silent skip is indistinguishable from a disk that was never detected.
       if grep -qF "pcie_root = \"${_PC}\";" "${SLOTS}"; then
         _log "already slotted: ${F} [${_PC}], an nvme controller only recognizes one disk"
-        continue
-      fi
-      if [ "${_NVME_STORAGE}" = true ]; then
-        COUNT=$((COUNT + 1))
-        {
-          echo "    internal_slot@${COUNT} {"
-          echo "        nvme {"
-          echo "            pcie_root = \"${_PC}\";"
-          echo "        };"
-          echo "    };"
-        } >>"${SLOTS}"
         continue
       fi
       # power_limit is a fixed-width DSM field (30 chars), one entry per
@@ -780,8 +763,7 @@ dtModel() {
       echo "    #address-cells = <1>;"
       echo "    #size-cells = <0>;"
       # One entry per nvme_slot, or no property at all when there is none.
-      # PAS7700 has no nvme_slot but has always carried it empty.
-      if [ -n "${POWER_LIMIT}" ] || [ "${_NVME_STORAGE}" = true ]; then
+      if [ -n "${POWER_LIMIT}" ]; then
         echo "    power_limit = \"${POWER_LIMIT}\";"
       fi
       cat "${SLOTS}"
@@ -885,10 +867,8 @@ dtUpdate() {
   usb_slot_find=""
   case "${F}" in
     nvme*)
-      # pcie_root alone: on epyc7003ntb NVMe is an internal_slot@ with an
-      # nvme { } child rather than an nvme_slot@, and dtModel already
-      # guarantees one NVMe slot per controller, so its presence means this
-      # disk has a bay.
+      # pcie_root alone: dtModel guarantees one NVMe slot per controller, so
+      # its presence means this disk has a bay.
       nvme_slot_find="$(grep -F "pcie_root = \"${_KEY}\";" "${TEMP_DTS}" 2>/dev/null | head -1)"
       ;;
     *)

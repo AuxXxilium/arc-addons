@@ -908,7 +908,7 @@ m2_drive(){
     fi
 }
 
-# NVMe drives in drive bays (all-flash models such as the PAS7700) are DSM's
+# NVMe drives in drive bays (all-flash models) are DSM's
 # internal data drives, not M.2 cache drives: synodisk lists them as
 # internal, never as cache, so m2_drive skipped them and they never reached
 # the host db. With drive rule version 3 a drive missing from the db is
