@@ -764,6 +764,24 @@ EOF
   sed -i 's|ExecStart=.*|ExecStart=/bin/true|g' /tmpRoot/usr/lib/systemd/system/syno-oob-check-status.service 2>/dev/null
   sed -i 's|ExecStart=.*|ExecStart=/bin/true|g' /tmpRoot/usr/lib/systemd/system/syno_update_disk_logs.service 2>/dev/null
 
+  # numanod (NUMA Node Optimization Daemon) is made for SA6400's four NUMA
+  # nodes: with one it exits at once ("numa node should not < 2"), with two
+  # or three it fails reading the masks of nodes 2 and 3 (IndexError). With
+  # Restart=always, and restarted by 50-md-numanod.rules on every md change,
+  # it then hits the start limit and stays "failed". Skip it by condition
+  # where node3 is missing (no start, no restart, no failure); machines with
+  # four or more nodes are unchanged. A drop-in in /etc, Synology's unit
+  # stays untouched; written before DSM's systemd starts, so no
+  # daemon-reload is needed.
+  if [ -f /tmpRoot/usr/lib/systemd/system/numanod.service ]; then
+    mkdir -p /tmpRoot/etc/systemd/system/numanod.service.d
+    {
+      echo "# arc misc addon: numanod needs four NUMA nodes"
+      echo "[Unit]"
+      echo "ConditionPathExists=/sys/devices/system/node/node3"
+    } >/tmpRoot/etc/systemd/system/numanod.service.d/arc-numa.conf
+  fi
+
   # getty
   for I in $(cat /proc/cmdline 2>/dev/null | grep -Eo 'getty=[^ ]+' | sed 's/getty=//'); do
     TTYN="$(echo "${I}" | cut -d',' -f1)"
