@@ -452,10 +452,22 @@ checkAlldisk() {
 
 # Where a disk is connected, as the loader writes it into loaderport= (its
 # hwscan.LoaderPort): <PCI address of the controller>/ata<port, from 0>:<target>:<lun>,
-# /scsi<channel>:<target>:<lun> or /nvme<namespace>. ${1}: its name in /sys/block.
+# /scsi<channel>:<target>:<lun>, /sn<serial number> behind a SAS controller,
+# or /nvme<namespace>; a USB disk as in usbport= (its hwscan.USBBoot):
+# <controller>/<hs|ss>/<port chain>. ${1}: its name in /sys/block.
 _disk_port() {
   _DP="$(readlink -f "/sys/block/${1}" 2>/dev/null)"
-  case "${_DP}" in '' | */usb*) return 0 ;; esac
+  case "${_DP}" in
+    '') return 0 ;;
+    */usb[0-9]*/*)
+      _DP_DEV="$(echo "${_DP}" | tr '/' '\n' | grep -E '^[0-9]+-[0-9.]+$' | tail -1)"
+      [ -n "${_DP_DEV}" ] || return 0
+      _DP_HUB="$(echo "${_DP}" | sed -n 's#^\(.*/usb[0-9][0-9]*\)/.*#\1#p')"
+      case "$(cat "${_DP_HUB}/speed" 2>/dev/null)" in 1.5 | 12 | 480 | '') _DP_SP=hs ;; *) _DP_SP=ss ;; esac
+      echo "$(basename "$(dirname "${_DP_HUB}")")/${_DP_SP}/${_DP_DEV#*-}"
+      return 0
+      ;;
+  esac
   _DP_PCI="$(echo "${_DP}" | tr '/' '\n' | grep -E '^[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$' | tail -1)"
   [ -n "${_DP_PCI}" ] || return 0
   case "${1}" in
@@ -466,6 +478,13 @@ _disk_port() {
   _DP_SC="${_DP_SC#*:}"
   _DP_ATA="$(echo "${_DP}" | tr '/' '\n' | grep -E '^ata[0-9]+$' | tail -1)"
   if [ -z "${_DP_ATA}" ]; then
+    case "${_DP}" in
+      */end_device-*)
+        # A SAS controller numbers its targets as it finds them.
+        _DP_SN="$(tail -c +5 "/sys/block/${1}/device/vpd_pg80" 2>/dev/null | tr -d ' \000')"
+        case "${_DP_SN}" in '' | *[!A-Za-z0-9._-]*) ;; *) [ ${#_DP_SN} -le 40 ] && { echo "${_DP_PCI}/sn${_DP_SN}"; return 0; } ;; esac
+        ;;
+    esac
     echo "${_DP_PCI}/scsi${_DP_SC}"
     return 0
   fi
@@ -517,6 +536,62 @@ _find_bootdisk() {
   BOOTDISK_PART3="$(awk -F= '/DEVNAME/ {print $2}' "/sys/dev/block/${BOOTDISK_PART3_MAJORMINOR}/uevent" 2>/dev/null)"
   [ -n "${BOOTDISK_PART3}" ] && BOOTDISK="$(basename "$(dirname /sys/block/*/${BOOTDISK_PART3} 2>/dev/null)" 2>/dev/null)"
   return 0
+}
+
+# True when ${1} still carries a loader: its third partition's ext4 label.
+_has_loader() {
+  for _HL_P in "${1}3" "${1}p3"; do
+    [ -f "/sys/block/${1}/${_HL_P}/dev" ] || continue
+    _HL_N="/dev/.loader-hide"
+    rm -f "${_HL_N}"
+    mknod "${_HL_N}" b $(tr ':' ' ' <"/sys/block/${1}/${_HL_P}/dev") 2>/dev/null || return 1
+    _HL_L="$(dd if="${_HL_N}" bs=8 skip=143 count=2 2>/dev/null | tr -d '\000')"
+    rm -f "${_HL_N}"
+    case "${_HL_L}" in AR[CX]3) return 0 ;; esac
+  done
+  return 1
+}
+
+# The other disks with a loader on them, as the loader lists them in
+# loaderhide= (its hwscan.LoaderHide): an old loader inside while a new one
+# runs from USB, a copy, a second stick. To DSM they are data disks: its
+# installer partitions every internal one, and one on USB is mounted and
+# written to. They are taken away from the kernel here, in the ramdisk before
+# the installer or DSM starts, and again when one comes back, so DSM has no
+# such disk. Never the loader's own, and only a disk that still carries a
+# loader.
+_hide_loaders() {
+  _HI="$(tr ' ' '\n' </proc/cmdline 2>/dev/null | sed -n 's/^loaderhide=//p' | tail -1)"
+  [ -n "${_HI}" ] || return 0
+  for _HD in /sys/block/sata* /sys/block/sas* /sys/block/sd* /sys/block/usb* /sys/block/nvme*; do
+    [ -e "${_HD}" ] || continue
+    _HD="${_HD##*/}"
+    [ "${_HD}" = "${BOOTDISK}" ] && continue
+    _HP="$(_disk_port "${_HD}")"
+    [ -n "${_HP}" ] || continue
+    case ",${_HI}," in *",${_HP},"*) ;; *) continue ;; esac
+    _has_loader "${_HD}" || continue
+    _HN="$(ls -d "/sys/block/${_HD}/${_HD}"* 2>/dev/null | sed "s#.*/#/dev/#")"
+    case "${_HD}" in
+      nvme*)
+        _HC="/sys/bus/pci/devices/${_HP%%/*}"
+        echo none >"${_HC}/driver_override" 2>/dev/null
+        echo "${_HP%%/*}" >"${_HC}/driver/unbind" 2>/dev/null
+        ;;
+      *) echo 1 >"/sys/block/${_HD}/device/delete" 2>/dev/null ;;
+    esac
+    _HT=0
+    while [ -e "/sys/block/${_HD}" ] && [ "${_HT}" -lt 10 ]; do
+      _HT=$((_HT + 1))
+      sleep 1
+    done
+    if [ -e "/sys/block/${_HD}" ]; then
+      _log "${_HD} on ${_HP} is another loader disk and could not be hidden"
+    else
+      _log "${_HD} on ${_HP} is another loader disk: hidden from DSM"
+      rm -f "/dev/${_HD}" ${_HN}
+    fi
+  done
 }
 
 checkSynoboot() {
@@ -1223,6 +1298,8 @@ echo "BOOTDISK=${BOOTDISK}"
 echo "BOOTDISK_PHYSDEVPATH=${BOOTDISK_PHYSDEVPATH}"
 echo "BOOTDISK_PCIEPATH=${BOOTDISK_PCIEPATH}"
 echo "BOOTDISK_ATAPORT=${BOOTDISK_ATAPORT}"
+
+_hide_loaders
 
 checkSynoboot
 
