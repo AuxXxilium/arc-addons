@@ -503,7 +503,9 @@ _disk_port() {
 # 2. loaderport=, where the loader says its disk is connected: on 5.x a
 #    SATA, SCSI or NVMe loader is an ordinary disk to the kernel;
 # 3. the nodes there, then the label. With several disks that have it and
-#    none of the above yet, the kernel may still be at the USB stick.
+#    none of the above yet, or other loader disks named in loaderhide=, the
+#    kernel may still be at the USB stick: the one disk with the label may be
+#    one of those others.
 _find_bootdisk() {
   _BD_PORT="$(tr ' ' '\n' </proc/cmdline 2>/dev/null | sed -n 's/^loaderport=//p' | tail -1)"
   _BD_TRY=0
@@ -521,7 +523,7 @@ _find_bootdisk() {
         BOOTDISK="${_BD}"
         return 0
       done
-    elif [ "$(/sbin/blkid 2>/dev/null | grep -c 'LABEL="ARC3"')" -lt 2 ]; then
+    elif [ -z "$(_loaderhide)" ] && [ "$(/sbin/blkid 2>/dev/null | grep -c 'LABEL="ARC3"')" -lt 2 ]; then
       break
     fi
     [ -b /dev/synoboot3 ] && break
@@ -552,46 +554,75 @@ _has_loader() {
   return 1
 }
 
+_loaderhide() { tr ' ' '\n' </proc/cmdline 2>/dev/null | sed -n 's/^loaderhide=//p' | tail -1; }
+
 # The other disks with a loader on them, as the loader lists them in
 # loaderhide= (its hwscan.LoaderHide): an old loader inside while a new one
 # runs from USB, a copy, a second stick. To DSM they are data disks: its
 # installer partitions every internal one, and one on USB is mounted and
 # written to. They are taken away from the kernel here, in the ramdisk before
-# the installer or DSM starts, and again when one comes back, so DSM has no
-# such disk. Never the loader's own, and only a disk that still carries a
-# loader.
+# the installer or DSM starts and before the loader's own disk is looked for,
+# and again when one comes back, so DSM has no such disk. Never the loader's
+# own, and only a disk that still carries a loader. ${1}: how many seconds to
+# wait for those that are not there yet; they were when the loader ran.
 _hide_loaders() {
-  _HI="$(tr ' ' '\n' </proc/cmdline 2>/dev/null | sed -n 's/^loaderhide=//p' | tail -1)"
+  _HI="$(_loaderhide)"
   [ -n "${_HI}" ] || return 0
-  for _HD in /sys/block/sata* /sys/block/sas* /sys/block/sd* /sys/block/usb* /sys/block/nvme*; do
-    [ -e "${_HD}" ] || continue
-    _HD="${_HD##*/}"
-    [ "${_HD}" = "${BOOTDISK}" ] && continue
-    _HP="$(_disk_port "${_HD}")"
-    [ -n "${_HP}" ] || continue
-    case ",${_HI}," in *",${_HP},"*) ;; *) continue ;; esac
-    _has_loader "${_HD}" || continue
-    _HN="$(ls -d "/sys/block/${_HD}/${_HD}"* 2>/dev/null | sed "s#.*/#/dev/#")"
-    case "${_HD}" in
-      nvme*)
-        _HC="/sys/bus/pci/devices/${_HP%%/*}"
-        echo none >"${_HC}/driver_override" 2>/dev/null
-        echo "${_HP%%/*}" >"${_HC}/driver/unbind" 2>/dev/null
-        ;;
-      *) echo 1 >"/sys/block/${_HD}/device/delete" 2>/dev/null ;;
-    esac
-    _HT=0
-    while [ -e "/sys/block/${_HD}" ] && [ "${_HT}" -lt 10 ]; do
-      _HT=$((_HT + 1))
-      sleep 1
+  _HO="$(tr ' ' '\n' </proc/cmdline 2>/dev/null | sed -n 's/^loaderport=//p' | tail -1)"
+  _HDONE=","
+  _HW=0
+  while :; do
+    for _HD in /sys/block/sata* /sys/block/sas* /sys/block/sd* /sys/block/usb* /sys/block/nvme*; do
+      [ -e "${_HD}" ] || continue
+      _HD="${_HD##*/}"
+      [ "${_HD}" = "${BOOTDISK}" ] && continue
+      _HP="$(_disk_port "${_HD}")"
+      [ -n "${_HP}" ] && [ "${_HP}" != "${_HO}" ] || continue
+      case ",${_HI}," in *",${_HP},"*) ;; *) continue ;; esac
+      case "${_HDONE}" in *",${_HP},"*) continue ;; esac
+      # Its partitions are read a moment after the disk is there.
+      if ! _has_loader "${_HD}"; then
+        [ "${_HW}" -lt "${1:-0}" ] && [ ! -d "/sys/block/${_HD}/${_HD}3" ] && [ ! -d "/sys/block/${_HD}/${_HD}p3" ] && continue
+        _HDONE="${_HDONE}${_HP},"
+        _log "${_HD} on ${_HP} has no loader any more: left to DSM"
+        continue
+      fi
+      _hide_disk "${_HD}" "${_HP}"
+      _HDONE="${_HDONE}${_HP},"
     done
-    if [ -e "/sys/block/${_HD}" ]; then
-      _log "${_HD} on ${_HP} is another loader disk and could not be hidden"
-    else
-      _log "${_HD} on ${_HP} is another loader disk: hidden from DSM"
-      rm -f "/dev/${_HD}" ${_HN}
-    fi
+    [ "${_HW}" -lt "${1:-0}" ] || break
+    _HALL=1
+    for _HP in $(echo "${_HI}" | tr ',' ' '); do
+      case "${_HDONE}" in *",${_HP},"*) ;; *) _HALL=0 ;; esac
+    done
+    [ "${_HALL}" = "1" ] && break
+    _HW=$((_HW + 1))
+    sleep 1
   done
+}
+
+# Takes the disk ${1} on port ${2} away from the kernel, and its nodes.
+_hide_disk() {
+  _HN="$(ls -d "/sys/block/${1}/${1}"* 2>/dev/null | sed "s#.*/#/dev/#")"
+  case "${1}" in
+    nvme*)
+      _HC="/sys/bus/pci/devices/${2%%/*}"
+      echo none >"${_HC}/driver_override" 2>/dev/null
+      echo "${2%%/*}" >"${_HC}/driver/unbind" 2>/dev/null
+      ;;
+    *) echo 1 >"/sys/block/${1}/device/delete" 2>/dev/null ;;
+  esac
+  _HT=0
+  while [ -e "/sys/block/${1}" ] && [ "${_HT}" -lt 10 ]; do
+    _HT=$((_HT + 1))
+    sleep 1
+  done
+  if [ -e "/sys/block/${1}" ]; then
+    _log "${1} on ${2} is another loader disk and could not be hidden"
+  else
+    _log "${1} on ${2} is another loader disk: hidden from DSM"
+    rm -f "/dev/${1}" ${_HN}
+  fi
 }
 
 checkSynoboot() {
@@ -1282,6 +1313,7 @@ fi
 [ -z "$(/sbin/blkid -L ARC3 2>/dev/null)" ] && checkAlldisk
 
 BOOTDISK=""
+if [ "${1}" = "--create" ]; then _hide_loaders 20; else _hide_loaders 0; fi
 _find_bootdisk
 [ -n "${BOOTDISK}" ] && BOOTDISK_PHYSDEVPATH="$(awk -F= '/PHYSDEVPATH/ {print $2}' "/sys/block/${BOOTDISK}/uevent" 2>/dev/null)"
 
@@ -1299,8 +1331,6 @@ echo "BOOTDISK_PHYSDEVPATH=${BOOTDISK_PHYSDEVPATH}"
 echo "BOOTDISK_PCIEPATH=${BOOTDISK_PCIEPATH}"
 echo "BOOTDISK_ATAPORT=${BOOTDISK_ATAPORT}"
 
-_hide_loaders
-
 checkSynoboot
 
 case ${1} in
@@ -1317,6 +1347,10 @@ case ${1} in
     # on every boot, as soon as udev replayed the loader's add event. The same
     # two checks dtModel skips it with: its name, or its physical path.
     _UPD="$(basename "${2:-}" 2>/dev/null)"
+    if [ -n "$(_loaderhide)" ] && [ ! -e "/sys/block/${_UPD}" ]; then
+      _log "${_UPD} is hidden, nothing to map"
+      exit 0
+    fi
     _UPD_PP="$(awk -F= '/PHYSDEVPATH/ {print $2}' "/sys/block/${_UPD}/uevent" 2>/dev/null)"
     if _is_loader "${_UPD}" "${_UPD_PP}"; then
       _log "${_UPD} is the loader, nothing to map"
