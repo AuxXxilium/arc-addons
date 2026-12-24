@@ -13,6 +13,19 @@ _link_kmod() {
   done
 }
 
+# _igpu_share <vendor+device>: true when that Intel iGPU is an SR-IOV virtual
+# function: it has no I/O BAR (4), a whole iGPU always has one. DG1, DG2 and
+# ATS-M have none either and are left out.
+_igpu_share() {
+  case "$(echo "$1" | cut -c5-8)" in 49* | 56* | 4f*) return 1 ;; esac
+  for _D in /sys/bus/pci/devices/*; do
+    [ "$(cat "${_D}/vendor" "${_D}/device" 2>/dev/null | sed "s/^0x//" | tr -d "\n")" = "$(echo "$1" | tr "A-F" "a-f")" ] || continue
+    _R="$(sed -n 5p "${_D}/resource" 2>/dev/null)"
+    [ -n "${_R}" ] && [ -z "$(echo "${_R}" | tr -d " x0")" ] && return 0
+  done
+  return 1
+}
+
 # Every display device of PCI vendor $1, as space-separated "vvvvdddd". Matches
 # the whole display class (03), not just subclass 0300 "VGA compatible
 # controller": modern Intel iGPUs report 0380 "Display controller" instead - a
@@ -279,7 +292,10 @@ elif [ "${1}" = "modules" ]; then
     for _G in ${GPU}; do
       PCI="pci:v0000$(echo "${_G}" | cut -c1-4)d0000$(echo "${_G}" | cut -c5-8)"
       if [ -n "${I915_ALIASES}" ] && echo "${I915_ALIASES}" | grep -iq "${PCI}"; then
-        continue
+        # A share of an iGPU (SR-IOV) goes to i915 first, but only where the
+        # host runs an i915 with SR-IOV or its xe serves i915 guests. i915
+        # hands it over otherwise (mainline xe as in Ignis): xe must be there.
+        _igpu_share "${_G}" || continue
       fi
       if echo "${XE_ALIASES}" | grep -iq "${PCI}"; then
         XE_WANTED=true
