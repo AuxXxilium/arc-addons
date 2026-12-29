@@ -12,6 +12,12 @@ echo -ne "Content-type: text/plain; charset=\"UTF-8\"\r\n\r\n"
 # which lets root in without a password, and none to start by its address either.
 /usr/bin/killall inetd 2>/dev/null || true
 rm -f /usr/syno/web/webman/start_telnet.cgi
+# The boot log (serial number, network addresses) and the clean-up are behind
+# it, too: arc-recovery runs them from here for whoever is signed in.
+mkdir -p /usr/lib/recovery
+for F in get_logs.cgi clean_system_disk.cgi; do
+  [ -f "/usr/syno/web/webman/${F}" ] && mv -f "/usr/syno/web/webman/${F}" /usr/lib/recovery/
+done
 
 IP="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
 [ -z "${IP}" ] && IP="$(ip -4 addr show scope global 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p' | head -n 1)"
@@ -32,7 +38,8 @@ IP="${IP:-<ip>}"
   echo "To 'Open terminal and files': https://${IP}:7681"
   echo "To 'Force re-install DSM': http://${IP}:5000/web_install.html"
   echo "To 'Reboot to Config Mode': http://${IP}:5000/webman/reboot_to_loader.cgi"
-  echo "To 'Show Boot Log': http://${IP}:5000/webman/get_logs.cgi"
+  echo "To 'Show Boot Log': sh /usr/lib/recovery/get_logs.cgi"
+  echo "To 'Clean System Partition': sh /usr/lib/recovery/clean_system_disk.cgi"
 } >/etc/motd
 
 # HTTPS on port 7681, sign-in as root with the password of the loader's page.

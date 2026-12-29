@@ -21,6 +21,10 @@ button{font:inherit;font-weight:600;border:0;border-radius:16px;padding:12px 16p
 @media (prefers-color-scheme:dark){.card .wrong{color:#f87171}}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px}
 header button{padding:8px 14px}
+header h1{flex:1}
+.soft{padding:8px 14px;border-radius:16px;background:var(--card);color:inherit;font-weight:600;text-decoration:none;white-space:nowrap}
+.card .soft{display:block;margin-top:12px;padding:12px 16px;background:var(--bg);text-align:center}
+@media (max-width:480px){header{flex-wrap:wrap}header h1{flex:1 0 100%}}
 main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:0 16px 16px}
 section{display:flex;flex-direction:column;min-height:0;background:var(--card);border-radius:22px;overflow:hidden}
 h2{font-size:15px;margin:0;padding:10px 16px;display:flex;justify-content:space-between}
@@ -42,10 +46,20 @@ iframe{flex:1;width:100%;border:0;background:#fff}
 </body>
 </html>
 <!-- part -->
-<header><h1>@NAME@ Recovery</h1><form method="post" action="/logout"><button>Sign out</button></form></header>
+<header><h1>@NAME@ Recovery</h1><a class="soft" href="/log" target="_blank">Boot log</a><a class="soft" href="/clean">Clean up</a><form method="post" action="/logout"><button>Sign out</button></form></header>
 <main>
 <section><h2>Terminal <a href="/terminal/" target="_blank">Full page</a></h2><iframe src="/terminal/" title="Terminal"></iframe></section>
 <section><h2>Files <a href="/files/" target="_blank">Full page</a></h2><iframe src="/files/" title="Files"></iframe></section>
 </main>
+</body>
+</html>
+<!-- part -->
+<form class="card" method="post" action="/clean">
+<h1>Clean up</h1>
+<p>Deletes downloaded DSM updates and the installer's old logs from the system partition. Your data and settings stay.</p>
+<!-- said -->
+<button>Clean up</button>
+<a class="soft" href="/">Back</a>
+</form>
 </body>
 </html>

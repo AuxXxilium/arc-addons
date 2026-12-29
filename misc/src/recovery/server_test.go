@@ -271,3 +271,75 @@ func TestMountedAt(t *testing.T) {
 		t.Errorf("%q", at)
 	}
 }
+
+// The boot log and the clean-up, which recovery.cgi takes off port 5000, are
+// there for whoever is signed in, and looking at the clean-up deletes nothing.
+func TestLogAndCleanUp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	script := func(name, does string) {
+		os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nprintf 'Content-type: text/plain\\r\\n\\r\\n'\n"+does+"\n"), 0o755)
+	}
+	script("get_logs.cgi", "echo '<b>sn=1</b>'")
+	script("clean_system_disk.cgi", "touch '"+ran+"'; echo '{\"success\": true}'")
+	s := &server{name: "Arc", hash: shaCrypt("secret", "$6$abc$"), known: map[string]session{}, scripts: dir}
+	h := s.handler("", "")
+	key := ""
+	do := func(method, path, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "https://x"+path, strings.NewReader("user=root&password=secret"))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Cookie", key)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	for _, c := range [][2]string{{"GET", "/log"}, {"GET", "/clean"}, {"POST", "/clean"}} {
+		if w := do(c[0], c[1], "https://x"); w.Code != 401 || strings.Contains(w.Body.String(), "sn=") {
+			t.Errorf("%s %s without a session: %d", c[0], c[1], w.Code)
+		}
+	}
+	key, _, _ = strings.Cut(do("POST", "/login", "https://x").Header().Get("Set-Cookie"), ";")
+	if w := do("GET", "/log", ""); w.Body.String() != "<b>sn=1</b>\n" || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") {
+		t.Errorf("boot log: %d %v %q", w.Code, w.Header(), w.Body)
+	}
+	if w := do("GET", "/clean", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Deletes downloaded") || strings.Contains(w.Body.String(), "Done.") {
+		t.Errorf("clean-up: %d %q", w.Code, w.Body)
+	}
+	if w := do("POST", "/clean", "http://x:5000"); w.Code != 403 {
+		t.Errorf("clean-up from another page: %d", w.Code)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("cleaned up without being told")
+	}
+	if w := do("POST", "/clean", "https://x"); !strings.Contains(w.Body.String(), "Done.") {
+		t.Errorf("clean-up: %d %q", w.Code, w.Body)
+	}
+	if _, err := os.Stat(ran); err != nil {
+		t.Error("not cleaned up")
+	}
+	script("clean_system_disk.cgi", "echo '{\"success\": false}'")
+	if w := do("POST", "/clean", "https://x"); !strings.Contains(w.Body.String(), "did not work") {
+		t.Errorf("failed clean-up: %q", w.Body)
+	}
+}
+
+// recovery.cgi puts the scripts where this program looks for them, and in a
+// folder Arx does not write another way.
+func TestScriptsFolder(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "all", "usr", "syno", "web", "webman", "recovery.cgi"))
+	if err != nil {
+		t.Skip("not in the repository")
+	}
+	if !strings.Contains(string(b), "mkdir -p "+scripts+"\n") || strings.Contains(scripts, "arc") {
+		t.Errorf("recovery.cgi does not use %s", scripts)
+	}
+	for _, gone := range []string{"webman/get_logs.cgi\"", "webman/clean_system_disk.cgi\"", "sshx"} {
+		if strings.Contains(string(b), "5000/"+gone) || gone == "sshx" && strings.Contains(string(b), gone) {
+			t.Errorf("the terminal's first lines name %s", gone)
+		}
+	}
+}

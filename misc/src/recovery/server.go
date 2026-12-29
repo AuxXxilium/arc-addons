@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +37,9 @@ type server struct {
 	slow  time.Duration
 	mu    sync.Mutex
 	known map[string]session
+	// scripts is where recovery.cgi has put the two that were open to
+	// everybody on port 5000.
+	scripts string
 	// onSignIn, if any, is run before the terminal opens.
 	onSignIn func()
 }
@@ -52,6 +57,8 @@ func (s *server) handler(terminal, files string) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/terminal/", s.auth(proxy(terminal)))
 	mux.Handle("/files/", s.auth(proxy(files)))
+	mux.Handle("/log", s.auth(http.HandlerFunc(s.log)))
+	mux.Handle("/clean", s.auth(http.HandlerFunc(s.clean)))
 	mux.HandleFunc("/login", s.login)
 	mux.HandleFunc("/logout", s.logout)
 	mux.HandleFunc("/", s.front)
@@ -122,13 +129,50 @@ func (s *server) front(w http.ResponseWriter, r *http.Request) {
 	s.show(w, http.StatusOK, s.session(r) != nil, "")
 }
 
+// run is what one of the scripts says, less the header it has as a CGI.
+func (s *server) run(r *http.Request, name string) (string, error) {
+	out, err := exec.CommandContext(r.Context(), "/bin/sh", filepath.Join(s.scripts, name)).Output()
+	_, body, ok := strings.Cut(string(out), "\r\n\r\n")
+	if !ok {
+		body = string(out)
+	}
+	return body, err
+}
+
+// log is the boot log: with the serial number and the network addresses.
+func (s *server) log(w http.ResponseWriter, r *http.Request) {
+	text, err := s.run(r, "get_logs.cgi")
+	if text == "" && err != nil {
+		http.Error(w, "the boot log cannot be read: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	io.WriteString(w, text)
+}
+
+// clean says what the clean-up deletes, and does it when that is sent.
+func (s *server) clean(w http.ResponseWriter, r *http.Request) {
+	said := ""
+	if r.Method == http.MethodPost {
+		text, err := s.run(r, "clean_system_disk.cgi")
+		said = "<p><b>Done.</b></p>"
+		if err != nil || !strings.Contains(text, `"success": true`) {
+			said = `<p class="wrong">That did not work: there is no system partition, or it cannot be written.</p>`
+		}
+	}
+	page(w, http.StatusOK)
+	part := s.parts()
+	io.WriteString(w, part[0]+strings.Replace(part[3], "<!-- said -->", said, 1))
+}
+
+func (s *server) parts() []string {
+	return strings.Split(strings.ReplaceAll(pageHTML, "@NAME@", s.name), "<!-- part -->\n")
+}
+
 func (s *server) show(w http.ResponseWriter, code int, in bool, wrong string) {
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-	w.WriteHeader(code)
-	part := strings.Split(strings.ReplaceAll(pageHTML, "@NAME@", s.name), "<!-- part -->\n")
+	page(w, code)
+	part := s.parts()
 	body := part[1]
 	if in {
 		body = part[2]
@@ -139,6 +183,15 @@ func (s *server) show(w http.ResponseWriter, code int, in bool, wrong string) {
 		body = strings.Replace(body, "<!-- wrong -->", wrong, 1)
 	}
 	io.WriteString(w, part[0]+body)
+}
+
+// page is the header of an answer that is one of page.html's.
+func page(w http.ResponseWriter, code int) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.WriteHeader(code)
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {

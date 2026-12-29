@@ -33,6 +33,8 @@ import (
 const (
 	runDir = "/run/arc-recovery"
 	disk   = "/dev/synoboot3"
+	// Not below /usr/arc: Arx writes that as /usr/arx in recovery.cgi.
+	scripts = "/usr/lib/recovery"
 )
 
 func main() {
@@ -76,7 +78,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{name: l.name, hash: l.hash, slow: time.Second, known: map[string]session{}, onSignIn: mountSystem}
+	s := &server{name: l.name, hash: l.hash, slow: time.Second, known: map[string]session{}, onSignIn: mountSystem, scripts: scripts}
 	log.Printf("https on port %d", *port)
 	log.Fatal(webtls.Serve(ln, k, s.handler(terminal, files), nil))
 }
