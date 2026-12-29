@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"arc-recovery/webtls"
 )
 
 // page.html is three parts, split at its <!-- marks -->: the head, the
@@ -24,17 +26,24 @@ var pageHTML string
 // __Host-: the browser takes it only over HTTPS, and sends it to this host.
 const cookie = "__Host-recovery"
 
-const sessionFor = 12 * time.Hour
+var sessionFor = 12 * time.Hour
 
 type server struct {
 	name, hash string
-	// try lets one password be checked at a time, a wrong one for a second.
-	try   sync.Mutex
+	// tries is what sign-ins go through; a wrong one waits slow.
+	tries webtls.Tries
 	slow  time.Duration
 	mu    sync.Mutex
-	known map[string]time.Time
+	known map[string]session
 	// onSignIn, if any, is run before the terminal opens.
 	onSignIn func()
+}
+
+// session is one sign-in: its end, signed out or after sessionFor, ends the
+// terminals and transfers opened with it.
+type session struct {
+	context.Context
+	end context.CancelFunc
 }
 
 // handler is the sign-in, and behind it the terminal and the files, each a
@@ -72,20 +81,25 @@ func ownOrigin(r *http.Request) bool {
 	return o == "" && !ws || o == "https://"+r.Host
 }
 
-func (s *server) signedIn(r *http.Request) bool {
+// session is the one r belongs to, or nil.
+func (s *server) session(r *http.Request) *session {
 	c, err := r.Cookie(cookie)
 	if err != nil {
-		return false
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	until, ok := s.known[c.Value]
-	return ok && time.Now().Before(until)
+	in, ok := s.known[c.Value]
+	if !ok || in.Err() != nil {
+		return nil
+	}
+	return &in
 }
 
 func (s *server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.signedIn(r) {
+		in := s.session(r)
+		if in == nil {
 			if r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html") {
 				http.Redirect(w, r, "/", http.StatusSeeOther)
 				return
@@ -93,7 +107,10 @@ func (s *server) auth(next http.Handler) http.Handler {
 			http.Error(w, "sign in first", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		defer context.AfterFunc(in, cancel)()
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -102,10 +119,10 @@ func (s *server) front(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.show(w, http.StatusOK, s.signedIn(r), false)
+	s.show(w, http.StatusOK, s.session(r) != nil, "")
 }
 
-func (s *server) show(w http.ResponseWriter, code int, in, wrong bool) {
+func (s *server) show(w http.ResponseWriter, code int, in bool, wrong string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
@@ -115,10 +132,11 @@ func (s *server) show(w http.ResponseWriter, code int, in, wrong bool) {
 	body := part[1]
 	if in {
 		body = part[2]
-	} else if !wrong {
-		a, b, _ := strings.Cut(body, "<!-- wrong -->")
-		_, b, _ = strings.Cut(b, "\n")
-		body = a + b
+	} else {
+		if wrong != "" {
+			wrong = `<p class="wrong">` + wrong + "</p>"
+		}
+		body = strings.Replace(body, "<!-- wrong -->", wrong, 1)
 	}
 	io.WriteString(w, part[0]+body)
 }
@@ -130,14 +148,15 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	user, pass := r.PostFormValue("user"), r.PostFormValue("password")
-	s.try.Lock()
-	ok := user == "root" && len(pass) <= 512 && verify(pass, s.hash)
-	if !ok {
-		time.Sleep(s.slow)
+	ok, busy := s.tries.Check(r, s.slow, func() bool {
+		return user == "root" && len(pass) <= 512 && verify(pass, s.hash)
+	})
+	if busy {
+		s.show(w, http.StatusTooManyRequests, false, "Another sign-in from here is still being checked. Try again in a moment.")
+		return
 	}
-	s.try.Unlock()
 	if !ok {
-		s.show(w, http.StatusUnauthorized, false, true)
+		s.show(w, http.StatusUnauthorized, false, "That user name or password is not right.")
 		return
 	}
 	if s.onSignIn != nil {
@@ -147,12 +166,14 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	rand.Read(b)
 	id := hex.EncodeToString(b)
 	s.mu.Lock()
-	for k, until := range s.known {
-		if time.Now().After(until) {
+	for k, in := range s.known {
+		if in.Err() != nil {
+			in.end()
 			delete(s.known, k)
 		}
 	}
-	s.known[id] = time.Now().Add(sessionFor)
+	ctx, end := context.WithTimeout(context.Background(), sessionFor)
+	s.known[id] = session{ctx, end}
 	s.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: cookie, Value: id, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -162,7 +183,10 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		if c, err := r.Cookie(cookie); err == nil {
 			s.mu.Lock()
-			delete(s.known, c.Value)
+			if in, ok := s.known[c.Value]; ok {
+				in.end()
+				delete(s.known, c.Value)
+			}
 			s.mu.Unlock()
 		}
 		http.SetCookie(w, &http.Cookie{Name: cookie, Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})

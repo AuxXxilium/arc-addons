@@ -42,6 +42,9 @@ const (
 	renew = 30 * 24 * time.Hour
 )
 
+// saveAgain is how long after a failed save the next one is.
+const saveAgain = time.Minute
+
 // written is a date no clock can be before: this code was not there yet. A
 // clock that says so is wrong (no battery, 1970 or 2000), and nothing is
 // judged by it.
@@ -98,7 +101,11 @@ type Keeper struct {
 	// has got it and Shown has not been called.
 	unseen bool
 	kept   bool
-	noted  string
+	// disk is whether the loader disk's own file has been looked for, and
+	// tried when saving was last.
+	disk  bool
+	tried time.Time
+	noted string
 	// failed is what could not be done last, said once.
 	failed string
 }
@@ -122,10 +129,10 @@ func Open(o Options) (*Keeper, error) {
 	k := &Keeper{o: o}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	disk := o.Mounted(o.Mount)
-	if disk && k.load(o.Dir) {
+	k.disk = o.Mounted(o.Mount)
+	if k.disk && k.load(o.Dir) {
 		k.kept = true
-	} else if k.load(o.RAM) && disk {
+	} else if k.load(o.RAM) && k.disk {
 		// The disk could not be written before, and may be now.
 		k.save()
 	}
@@ -241,6 +248,7 @@ func Fingerprint(der []byte) string {
 // is missing; the key stays. asked is the address a client is there on, or
 // nil. k.mu is held.
 func (k *Keeper) refresh(asked net.IP) error {
+	k.keepLate()
 	addrs := k.o.Addrs()
 	last := k.last()
 	fit := slices.DeleteFunc(slices.Clone(k.certs), k.ranOut)
@@ -281,6 +289,24 @@ func (k *Keeper) refresh(asked net.IP) error {
 	k.save()
 	k.note(addrs)
 	return nil
+}
+
+// keepLate saves what could not be saved before, once the disk takes it. When
+// the disk was not there at all until now, a certificate on it is the one the
+// browsers know, and is taken instead.
+func (k *Keeper) keepLate() {
+	if k.kept || len(k.certs) == 0 || time.Since(k.tried) < saveAgain || !k.o.Mounted(k.o.Mount) {
+		return
+	}
+	if !k.disk {
+		k.disk = true
+		if k.load(k.o.Dir) {
+			k.kept, k.unseen = true, false
+			os.Remove(filepath.Join(k.o.RAM, certFile))
+			return
+		}
+	}
+	k.save()
 }
 
 // missing is whether another certificate is needed beside certs.
@@ -435,7 +461,7 @@ func parse(b []byte) (*ecdsa.PrivateKey, []*tls.Certificate, error) {
 // save keeps the key and the certificates on the loader disk, or in memory
 // when that cannot be: not mounted, read-only, full. k.mu is held.
 func (k *Keeper) save() {
-	k.kept = false
+	k.kept, k.tried = false, time.Now()
 	if len(k.certs) == 0 {
 		return
 	}
@@ -530,7 +556,7 @@ func hostAddrs() []net.IP {
 	var out []net.IP
 	ifaces, _ := net.Interfaces()
 	for _, i := range ifaces {
-		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 || !outside("/sys/class/net", i.Name) {
 			continue
 		}
 		addrs, _ := i.Addrs()

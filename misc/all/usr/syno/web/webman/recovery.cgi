@@ -40,7 +40,8 @@ IP="${IP:-<ip>}"
 echo "Starting terminal and files ..."
 /usr/sbin/arc-recovery >/var/log/arc-recovery.log 2>&1 </dev/null &
 
-cp -pf /usr/syno/web/web_index.html /usr/syno/web/web_install.html
+# Opened a second time, the page here is this one already.
+[ -f /usr/syno/web/web_install.html ] || cp -pf /usr/syno/web/web_index.html /usr/syno/web/web_install.html
 cp -pf /addons/web_index.html /usr/syno/web/web_index.html
 # arc-recovery mounts /dev/md0 at the sign-in: here the installer's start is
 # still at work with it, and takes the mount and the folder away at its end.

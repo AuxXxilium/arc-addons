@@ -20,6 +20,9 @@ import (
 // connections ahead and leave them silent; those are opened anew.
 var firstByte = 10 * time.Second
 
+// idle is how long a connection stays open with nothing asked on it.
+var idle = 2 * time.Minute
+
 // Serve answers on ln until it fails: page over HTTPS, and the same port
 // tells plain HTTP to come back with HTTPS. Which one a client speaks is in
 // its first byte.
@@ -41,6 +44,7 @@ func Serve(ln net.Listener, k *Keeper, page http.Handler, g *Gate) error {
 		// Generous: a build streams for minutes, and the browser is on
 		// the same LAN.
 		ReadHeaderTimeout: 20 * time.Second,
+		IdleTimeout:       idle,
 		// A browser that does not know the certificate yet ends the
 		// handshake with an error, every time.
 		ErrorLog: quiet,

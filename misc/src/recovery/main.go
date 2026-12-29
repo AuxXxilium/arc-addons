@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -75,7 +76,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{name: l.name, hash: l.hash, slow: time.Second, known: map[string]time.Time{}, onSignIn: mountSystem}
+	s := &server{name: l.name, hash: l.hash, slow: time.Second, known: map[string]session{}, onSignIn: mountSystem}
 	log.Printf("https on port %d", *port)
 	log.Fatal(webtls.Serve(ln, k, s.handler(terminal, files), nil))
 }
@@ -95,20 +96,39 @@ func fromDisk() (*loader, error) {
 		os.WriteFile(flag, []byte("1"), 0)
 		defer os.WriteFile(flag, old, 0)
 	}
-	if err := syscall.Mount(disk, dir, "ext4", syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "noload"); err != nil {
-		// Mounted already, by an addon that writes to it.
-		if err2 := syscall.Mount(disk, dir, "ext4", syscall.MS_RDONLY, ""); err2 != nil {
-			return nil, fmt.Errorf("%s cannot be read: %w", disk, err)
+	var err error
+	for range 3 {
+		if err = syscall.Mount(disk, dir, "ext4", syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "noload"); err == nil {
+			defer os.Remove(dir)
+			defer syscall.Unmount(dir, 0)
+			return readLoader(dir)
 		}
+		// Mounted already, by an addon that writes to it: read there.
+		if b, merr := os.ReadFile("/proc/mounts"); merr == nil {
+			if at := mountedAt(string(b), disk, sameDevice); at != "" {
+				return readLoader(at)
+			}
+		}
+		time.Sleep(time.Second)
 	}
-	defer os.Remove(dir)
-	defer syscall.Unmount(dir, 0)
-	return readLoader(dir)
+	return nil, fmt.Errorf("%s cannot be read: %w", disk, err)
+}
+
+// sameDevice is whether two names are one block device: the loader disk has
+// more than one.
+func sameDevice(a, b string) bool {
+	var x, y syscall.Stat_t
+	return syscall.Stat(a, &x) == nil && syscall.Stat(b, &y) == nil &&
+		x.Mode&syscall.S_IFMT == syscall.S_IFBLK && y.Mode&syscall.S_IFMT == syscall.S_IFBLK && x.Rdev == y.Rdev
 }
 
 // mountSystem mounts DSM's system partition at /tmpRoot, as the terminal's
 // first lines say. Without one, or with one mounted already, nothing happens.
+var mounting sync.Mutex
+
 func mountSystem() {
+	mounting.Lock()
+	defer mounting.Unlock()
 	const md, at = "/dev/md0", "/tmpRoot"
 	if b, err := os.ReadFile("/proc/mounts"); err != nil || !exists(md) || strings.Contains(string(b), " "+at+" ") {
 		return

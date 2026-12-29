@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -82,7 +83,7 @@ func TestSignIn(t *testing.T) {
 	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "inside "+r.URL.Path+" cookie="+r.Header.Get("Cookie"))
 	}))
-	s := &server{name: "Arc", hash: shaCrypt("secret", "$6$abc$"), known: map[string]time.Time{}}
+	s := &server{name: "Arc", hash: shaCrypt("secret", "$6$abc$"), known: map[string]session{}}
 	srv := httptest.NewTLSServer(s.handler(sock, sock))
 	defer srv.Close()
 	c := srv.Client()
@@ -150,5 +151,123 @@ func TestOwnOrigin(t *testing.T) {
 	}
 	if !ownOrigin(ws("https://10.0.0.5:7681")) || ownOrigin(ws("")) || ownOrigin(ws("http://10.0.0.5:5000")) || ownOrigin(ws("https://10.0.0.5:5001")) {
 		t.Error("the terminal's WebSocket is open to another page, or not to its own")
+	}
+}
+
+// inside is a server in front of a program that takes a WebSocket and then
+// says nothing, signed in to.
+func inside(t *testing.T) (srv *httptest.Server, cookies func() string, open func(cookie string) net.Conn) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets")
+	}
+	sock := filepath.Join(t.TempDir(), "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		io.Copy(io.Discard, c)
+	}))
+	s := &server{name: "Arc", hash: shaCrypt("secret", "$6$abc$"), known: map[string]session{}}
+	srv = httptest.NewTLSServer(s.handler(sock, sock))
+	t.Cleanup(srv.Close)
+	c := srv.Client()
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cookies = func() string {
+		res, err := c.PostForm(srv.URL+"/login", url.Values{"user": {"root"}, "password": {"secret"}})
+		if err != nil || len(res.Cookies()) != 1 {
+			t.Fatal(err, res)
+		}
+		return res.Cookies()[0].Name + "=" + res.Cookies()[0].Value
+	}
+	open = func(cookie string) net.Conn {
+		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		io.WriteString(conn, "GET /terminal/ws HTTP/1.1\r\nHost: x\r\nOrigin: https://x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: "+cookie+"\r\n\r\n")
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		b := make([]byte, 12)
+		if _, err := io.ReadFull(conn, b); err != nil || string(b) != "HTTP/1.1 101" {
+			t.Fatalf("%q %v", b, err)
+		}
+		return conn
+	}
+	return srv, cookies, open
+}
+
+// Signing out, and the end of the session, close the open terminals of that
+// session and no other.
+func TestSessionEndsTerminal(t *testing.T) {
+	srv, signIn, open := inside(t)
+	mine, other := signIn(), signIn()
+	a, b := open(mine), open(other)
+	req, _ := http.NewRequest("POST", srv.URL+"/logout", nil)
+	req.Header.Set("Cookie", mine)
+	if _, err := srv.Client().Do(req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(a); err != nil {
+		t.Errorf("open after signing out: %v", err)
+	}
+	b.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := io.ReadAll(b); err == nil {
+		t.Error("another session's terminal was closed too")
+	}
+
+	old := sessionFor
+	sessionFor = 500 * time.Millisecond
+	defer func() { sessionFor = old }()
+	if _, err := io.ReadAll(open(signIn())); err != nil {
+		t.Errorf("open after the session's time: %v", err)
+	}
+}
+
+// Whoever guesses waits alone.
+func TestGuessingKeepsNobodyOut(t *testing.T) {
+	s := &server{name: "Arc", hash: shaCrypt("secret", "$6$abc$"), slow: time.Second, known: map[string]session{}}
+	h := s.handler("", "")
+	from := func(addr, pass string) (int, string) {
+		r := httptest.NewRequest("POST", "https://x/login", strings.NewReader(url.Values{"user": {"root"}, "password": {pass}}.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = addr
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code, w.Body.String()
+	}
+	first := make(chan int)
+	go func() { c, _ := from("10.0.0.66:1", "wrong"); first <- c }()
+	time.Sleep(300 * time.Millisecond)
+	if c, b := from("10.0.0.66:2", "secret"); c != 429 || !strings.Contains(b, "still being checked") {
+		t.Errorf("a second attempt while the first waits: %d", c)
+	}
+	begun := time.Now()
+	if c, _ := from("10.0.0.5:1", "secret"); c != 303 || time.Since(begun) > 500*time.Millisecond {
+		t.Errorf("the owner: %d after %v", c, time.Since(begun))
+	}
+	if c := <-first; c != 401 {
+		t.Errorf("wrong password: %d", c)
+	}
+}
+
+func TestMountedAt(t *testing.T) {
+	const mounts = "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n/dev/sdc1 /mnt/p1 vfat rw 0 0\n/dev/sdc3 /mnt/my\\040p3 ext4 rw 0 0\n"
+	same := func(a, b string) bool { return a == "/dev/sdc3" && b == disk }
+	if at := mountedAt(mounts, disk, same); at != "/mnt/my p3" {
+		t.Errorf("%q", at)
+	}
+	if at := mountedAt("/dev/synoboot3 /mnt/p3 ext4 rw 0 0\n", disk, same); at != "/mnt/p3" {
+		t.Errorf("%q", at)
+	}
+	if at := mountedAt("/dev/sdc1 /mnt/p1 vfat rw 0 0\n", disk, same); at != "" {
+		t.Errorf("%q", at)
 	}
 }

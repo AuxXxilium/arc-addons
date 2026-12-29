@@ -127,3 +127,16 @@ func waitFor(path string, d time.Duration) bool {
 		}
 	}
 }
+
+// mountedAt is where dev is mounted by /proc/mounts, or "". same compares two
+// device names.
+func mountedAt(mounts, dev string, same func(a, b string) bool) string {
+	for _, l := range strings.Split(mounts, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 3 || f[0] != dev && (!strings.HasPrefix(f[0], "/") || !same(f[0], dev)) {
+			continue
+		}
+		return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(f[1])
+	}
+	return ""
+}
