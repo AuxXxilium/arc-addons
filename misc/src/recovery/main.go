@@ -86,6 +86,12 @@ func fromDisk() (*loader, error) {
 	}
 	dir := filepath.Join(runDir, "p3")
 	os.MkdirAll(dir, 0o700)
+	// Synology's kernel mounts the loader disk only while this flag is set.
+	const flag = "/proc/sys/kernel/syno_install_flag"
+	if old, err := os.ReadFile(flag); err == nil {
+		os.WriteFile(flag, []byte("1"), 0)
+		defer os.WriteFile(flag, old, 0)
+	}
 	if err := syscall.Mount(disk, dir, "ext4", syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "noload"); err != nil {
 		// Mounted already, by an addon that writes to it.
 		if err2 := syscall.Mount(disk, dir, "ext4", syscall.MS_RDONLY, ""); err2 != nil {

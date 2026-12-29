@@ -8,8 +8,10 @@
 
 echo -ne "Content-type: text/plain; charset=\"UTF-8\"\r\n\r\n"
 
-# The terminal and the files are behind a sign-in here: no telnet beside them.
+# The terminal and the files are behind a sign-in here: no telnet beside them,
+# which lets root in without a password, and none to start by its address either.
 /usr/bin/killall inetd 2>/dev/null || true
+rm -f /usr/syno/web/webman/start_telnet.cgi
 
 IP="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
 [ -z "${IP}" ] && IP="$(ip -4 addr show scope global 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p' | head -n 1)"
