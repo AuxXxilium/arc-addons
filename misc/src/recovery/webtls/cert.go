@@ -94,8 +94,8 @@ type Keeper struct {
 	key *ecdsa.PrivateKey
 	// certs are the certificates, the oldest first, all of one key.
 	certs []*tls.Certificate
-	// unseen is whether the last one was made by this program and no
-	// client has got it.
+	// unseen is whether the last one was made by this program, no client
+	// has got it and Shown has not been called.
 	unseen bool
 	kept   bool
 	noted  string
@@ -183,6 +183,15 @@ func (k *Keeper) Refresh() {
 		k.failed = err.Error()
 		log.Printf("the certificate stays as it is: %v", err)
 	}
+}
+
+// Shown is Refresh before the fingerprint is written where it stays, the
+// serial console: the certificate it names is not replaced after that.
+func (k *Keeper) Shown() {
+	k.Refresh()
+	k.mu.Lock()
+	k.unseen = false
+	k.mu.Unlock()
 }
 
 // Watch is Refresh every few seconds, so that the fingerprint on the screen
