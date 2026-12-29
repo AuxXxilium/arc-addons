@@ -13,6 +13,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"log"
@@ -21,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -73,7 +75,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{name: l.name, hash: l.hash, slow: time.Second, known: map[string]time.Time{}}
+	s := &server{name: l.name, hash: l.hash, slow: time.Second, known: map[string]time.Time{}, onSignIn: mountSystem}
 	log.Printf("https on port %d", *port)
 	log.Fatal(webtls.Serve(ln, k, s.handler(terminal, files), nil))
 }
@@ -102,6 +104,19 @@ func fromDisk() (*loader, error) {
 	defer os.Remove(dir)
 	defer syscall.Unmount(dir, 0)
 	return readLoader(dir)
+}
+
+// mountSystem mounts DSM's system partition at /tmpRoot, as the terminal's
+// first lines say. Without one, or with one mounted already, nothing happens.
+func mountSystem() {
+	const md, at = "/dev/md0", "/tmpRoot"
+	if b, err := os.ReadFile("/proc/mounts"); err != nil || !exists(md) || strings.Contains(string(b), " "+at+" ") {
+		return
+	}
+	os.MkdirAll(at, 0o755)
+	if out, err := exec.Command("/bin/mount", md, at).CombinedOutput(); err != nil {
+		log.Printf("the system partition is not mounted: %v %s", err, bytes.TrimSpace(out))
+	}
 }
 
 // keep runs a program that listens on socket, and again when it ends. It

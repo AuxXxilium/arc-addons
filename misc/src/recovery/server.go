@@ -33,6 +33,8 @@ type server struct {
 	slow  time.Duration
 	mu    sync.Mutex
 	known map[string]time.Time
+	// onSignIn, if any, is run before the terminal opens.
+	onSignIn func()
 }
 
 // handler is the sign-in, and behind it the terminal and the files, each a
@@ -137,6 +139,9 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		s.show(w, http.StatusUnauthorized, false, true)
 		return
+	}
+	if s.onSignIn != nil {
+		s.onSignIn()
 	}
 	b := make([]byte, 32)
 	rand.Read(b)

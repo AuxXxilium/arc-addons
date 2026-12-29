@@ -42,6 +42,6 @@ echo "Starting terminal and files ..."
 
 cp -pf /usr/syno/web/web_index.html /usr/syno/web/web_install.html
 cp -pf /addons/web_index.html /usr/syno/web/web_index.html
-mkdir -p /tmpRoot
-[ -b /dev/md0 ] && ! mountpoint -q /tmpRoot && mount /dev/md0 /tmpRoot
+# arc-recovery mounts /dev/md0 at the sign-in: here the installer's start is
+# still at work with it, and takes the mount and the folder away at its end.
 echo "Recovery mode is ready"
