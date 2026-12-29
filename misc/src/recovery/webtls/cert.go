@@ -129,7 +129,7 @@ func Open(o Options) (*Keeper, error) {
 		// The disk could not be written before, and may be now.
 		k.save()
 	}
-	return k, k.refresh()
+	return k, k.refresh(nil)
 }
 
 // Get is tls.Config's GetCertificate. A client that came in on an address no
@@ -138,8 +138,8 @@ func (k *Keeper) Get(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	ip := connIP(h.Conn)
-	if ip != nil && ip.To4() != nil && !ip.IsLoopback() && k.names(ip) == nil {
-		if err := k.refresh(); err != nil {
+	if ip != nil && !ip.IsLoopback() && k.names(ip) == nil {
+		if err := k.refresh(ip); err != nil {
 			log.Printf("the certificate stays as it is: %v", err)
 		}
 	}
@@ -179,7 +179,7 @@ func (k *Keeper) last() *tls.Certificate {
 func (k *Keeper) Refresh() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if err := k.refresh(); err != nil && err.Error() != k.failed {
+	if err := k.refresh(nil); err != nil && err.Error() != k.failed {
 		k.failed = err.Error()
 		log.Printf("the certificate stays as it is: %v", err)
 	}
@@ -238,12 +238,13 @@ func Fingerprint(der []byte) string {
 }
 
 // refresh drops the certificates that have run out, and makes one where one
-// is missing; the key stays. k.mu is held.
-func (k *Keeper) refresh() error {
+// is missing; the key stays. asked is the address a client is there on, or
+// nil. k.mu is held.
+func (k *Keeper) refresh(asked net.IP) error {
 	addrs := k.o.Addrs()
 	last := k.last()
 	fit := slices.DeleteFunc(slices.Clone(k.certs), k.ranOut)
-	if !k.missing(fit, addrs) {
+	if !k.missing(fit, addrs, asked) {
 		if len(fit) != len(k.certs) {
 			k.certs = fit
 			k.save()
@@ -284,14 +285,16 @@ func (k *Keeper) refresh() error {
 
 // missing is whether another certificate is needed beside certs.
 //
-// An IPv4 address none of them names is a reason, and one more IPv6 address
-// beside others is not: the prefix of a home connection changes by the day,
-// and every new certificate is a new warning in every browser.
-func (k *Keeper) missing(certs []*tls.Certificate, addrs []net.IP) bool {
+// An IPv4 address none of them names is a reason. An IPv6 address is one only
+// where there is no other and a client is there on it: the prefix of a home
+// connection changes by the day, the loader's own part of it with every start,
+// and at a start it is there before DHCP has answered. A certificate for each
+// would soon leave no room for the one the browsers know.
+func (k *Keeper) missing(certs []*tls.Certificate, addrs []net.IP, asked net.IP) bool {
 	if len(certs) == 0 {
 		return true
 	}
-	v4, known := false, len(addrs) == 0
+	v4, known := false, false
 	for _, ip := range addrs {
 		has := slices.ContainsFunc(certs, func(c *tls.Certificate) bool { return hasIP(c.Leaf.IPAddresses, ip) })
 		known = known || has
@@ -302,7 +305,7 @@ func (k *Keeper) missing(certs []*tls.Certificate, addrs []net.IP) bool {
 			}
 		}
 	}
-	return !v4 && !known
+	return !v4 && !known && hasIP(addrs, asked)
 }
 
 // ranOut is whether a certificate is near its end, or was made by a clock
