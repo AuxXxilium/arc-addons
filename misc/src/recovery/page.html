@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@NAME@ Recovery</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--text:#1c1c1e;--soft:#5f6068;--line:#d9d9df;--main:#d12b2b}
+@media (prefers-color-scheme:dark){:root{--bg:#131316;--card:#1d1d21;--text:#f2f2f5;--soft:#a6a7b0;--line:#33343b}}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+h1{font-size:20px;margin:0}
+.card{width:calc(100% - 32px);max-width:400px;margin:auto;background:var(--card);border-radius:26px;padding:28px 24px}
+.card p{color:var(--soft);margin:6px 0 0}
+label{display:block;margin-top:16px;font-weight:600}
+input{width:100%;margin-top:6px;padding:12px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:14px}
+button{font:inherit;font-weight:600;border:0;border-radius:16px;padding:12px 16px;background:var(--main);color:#fff;cursor:pointer}
+.card button{width:100%;margin-top:22px}
+.card .wrong{color:#b91c1c;font-weight:600}
+@media (prefers-color-scheme:dark){.card .wrong{color:#f87171}}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px}
+header button{padding:8px 14px}
+main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:0 16px 16px}
+section{display:flex;flex-direction:column;min-height:0;background:var(--card);border-radius:22px;overflow:hidden}
+h2{font-size:15px;margin:0;padding:10px 16px;display:flex;justify-content:space-between}
+h2 a{color:var(--soft);font-weight:400}
+iframe{flex:1;width:100%;border:0;background:#fff}
+@media (max-width:900px){main{grid-template-columns:1fr;grid-auto-rows:70vh;overflow:auto}}
+</style>
+</head>
+<body>
+<!-- part -->
+<form class="card" method="post" action="/login">
+<h1>@NAME@ Recovery</h1>
+<p>Sign in as root with the password of your @NAME@ loader page.</p>
+<!-- wrong --><p class="wrong">That user name or password is not right.</p>
+<label>User name<input name="user" value="root" autocomplete="username" autocapitalize="none"></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" autofocus></label>
+<button>Sign in</button>
+</form>
+</body>
+</html>
+<!-- part -->
+<header><h1>@NAME@ Recovery</h1><form method="post" action="/logout"><button>Sign out</button></form></header>
+<main>
+<section><h2>Terminal <a href="/terminal/" target="_blank">Full page</a></h2><iframe src="/terminal/" title="Terminal"></iframe></section>
+<section><h2>Files <a href="/files/" target="_blank">Full page</a></h2><iframe src="/files/" title="Files"></iframe></section>
+</main>
+</body>
+</html>

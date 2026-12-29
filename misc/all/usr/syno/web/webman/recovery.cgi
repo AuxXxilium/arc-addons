@@ -8,7 +8,12 @@
 
 echo -ne "Content-type: text/plain; charset=\"UTF-8\"\r\n\r\n"
 
-echo "Starting ttyd ..."
+# The terminal and the files are behind a sign-in here: no telnet beside them.
+/usr/bin/killall inetd 2>/dev/null || true
+
+IP="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
+[ -z "${IP}" ] && IP="$(ip -4 addr show scope global 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p' | head -n 1)"
+IP="${IP:-<ip>}"
 
 {
   echo "Arc Recovery Mode"
@@ -22,17 +27,16 @@ echo "Starting ttyd ..."
   echo "may be deleted when the system is updated/restarted."
   echo
   echo "'System partition /dev/md0 mounted to': /tmpRoot"
-  echo "To 'Force re-install DSM': http://<ip>:5000/web_install.html"
-  echo "To 'Reboot to Config Mode': http://<ip>:5000/webman/reboot_to_loader.cgi"
-  echo "To 'Show Boot Log': http://<ip>:5000/webman/get_logs.cgi"
+  echo "To 'Open terminal and files': https://${IP}:7681"
+  echo "To 'Force re-install DSM': http://${IP}:5000/web_install.html"
+  echo "To 'Reboot to Config Mode': http://${IP}:5000/webman/reboot_to_loader.cgi"
+  echo "To 'Show Boot Log': http://${IP}:5000/webman/get_logs.cgi"
 } >/etc/motd
 
-/usr/bin/killall ttyd 2>/dev/null || true
-/usr/sbin/ttyd -W -t titleFixed="Arc Recovery" login -f root >/dev/null 2>&1 &
-
-echo "Starting dufs ..."
-/usr/bin/killall dufs 2>/dev/null || true
-/usr/sbin/dufs -A -p 7304 / >/dev/null 2>&1 &
+# HTTPS on port 7681, sign-in as root with the password of the loader's page.
+# Only one runs at a time, a second one ends by itself.
+echo "Starting terminal and files ..."
+/usr/sbin/arc-recovery >/var/log/arc-recovery.log 2>&1 </dev/null &
 
 cp -pf /usr/syno/web/web_index.html /usr/syno/web/web_install.html
 cp -pf /addons/web_index.html /usr/syno/web/web_index.html

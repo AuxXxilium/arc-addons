@@ -73,9 +73,9 @@ elif [ "${1}" = "patches" ]; then
 elif [ "${1}" = "rcExit" ]; then
   echo "Installing addon misc - ${1}"
 
-  # enable telnet
+  # enable telnet, but not in recovery mode, which has a sign-in of its own
   sed -i 's/^root:x:0:0/root::0:0/' /etc/passwd
-  inetd
+  grep -wq "recovery" /proc/cmdline 2>/dev/null || inetd
 
   # invalid_disks
   # SH_FILE="/usr/syno/share/get_hcl_invalid_disks.sh"
@@ -129,7 +129,8 @@ elif [ "${1}" = "late" ]; then
   mkdir -vp /tmpRoot/usr/arc/addons
   # cp -pf "${0}" "/tmpRoot/usr/arc/addons/"
 
-  echo "Killing ttyd dufs..."
+  echo "Killing arc-recovery ttyd dufs..."
+  /usr/bin/killall arc-recovery 2>/dev/null || true
   /usr/bin/killall ttyd 2>/dev/null || true
   /usr/bin/killall dufs 2>/dev/null || true
 
