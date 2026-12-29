@@ -55,7 +55,13 @@ WORK_PATH="/mnt/p1"
 mkdir -p "${WORK_PATH}"
 
 cleanup() {
-  umount "${LOADER_DISK_PART1}" 2>/dev/null || return 1
+  # A reader that is just looking at it lets go within a moment.
+  N=0
+  while grep -q "^${LOADER_DISK_PART1} " /proc/mounts && ! umount "${LOADER_DISK_PART1}" 2>/dev/null; do
+    N=$((N + 1))
+    [ "${N}" -ge 10 ] && return 1
+    sleep 1
+  done
   if mount | grep -q "${WORK_PATH}"; then
     echo "Still mounted, not deleting ${WORK_PATH}"
     return 1
