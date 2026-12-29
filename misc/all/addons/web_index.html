@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="format-detection" content="telephone=no, email=no">
-  <title>Arc Recovery</title>
+  <title>Recovery mode</title>
   <style>
     :root { color-scheme: light dark; --bg: #f5f5f7; --card: #fff; --text: #1c1c1e; --soft: #5f6068; --main: #d12b2b; }
     @media (prefers-color-scheme: dark) { :root { --bg: #131316; --card: #1d1d21; --text: #f2f2f5; --soft: #a6a7b0; } }
@@ -20,13 +20,13 @@
 </head>
 <body>
   <main>
-    <h1>Arc Recovery</h1>
+    <h1>Recovery mode</h1>
     <p>A terminal and the files of this machine, over HTTPS. Sign in as root with the password of your loader page.</p>
     <a class="open" id="open" href="#">Open terminal and files</a>
     <p>Your browser warns about the certificate, because this machine made it itself. That is expected here.</p>
     <p>It does not open? Give it a minute after the start. If it stays that way, the loader disk could not be read. Then start the loader instead of recovery mode: its page has a terminal and a file manager too.</p>
   </main>
-  <footer>Arc Loader Recovery by <a href="https://github.com/AuxXxilium" target="_blank" rel="noopener">AuxXxilium</a></footer>
+  <footer>Recovery mode by <a href="https://github.com/AuxXxilium" target="_blank" rel="noopener">AuxXxilium</a></footer>
   <script>
     document.getElementById("open").href = "https://" + window.location.hostname + ":7681/";
   </script>
