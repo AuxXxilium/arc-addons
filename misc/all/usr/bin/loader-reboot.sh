@@ -43,6 +43,13 @@ LOADER_DISK_PART1="/dev/synoboot1"
 if ! lsmod | grep -qw vfat; then
   modprobe -q vfat
 fi
+# Arc Control builds the loader in /mnt/initrd, with the loader's partitions
+# mounted into it. While they are, a build is running or has not cleaned up yet.
+if awk '$5 == "/mnt/initrd" || index($5, "/mnt/initrd/") == 1 { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
+  echo "A loader build is still running. Not rebooting."
+  reset_arcsu
+  exit 1
+fi
 echo 1 >/proc/sys/kernel/syno_install_flag 2>/dev/null
 WORK_PATH="/mnt/p1"
 mkdir -p "${WORK_PATH}"
@@ -53,7 +60,8 @@ cleanup() {
     echo "Still mounted, not deleting ${WORK_PATH}"
     return 1
   fi
-  rm -rf "${WORK_PATH}" || return 1
+  # rmdir, never rm -rf: it cannot delete anything of a disk.
+  rmdir "${WORK_PATH}" 2>/dev/null || true
   echo 0 >/proc/sys/kernel/syno_install_flag 2>/dev/null
 }
 

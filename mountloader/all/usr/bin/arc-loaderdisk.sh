@@ -236,6 +236,69 @@ release_lock() {
   trap - EXIT INT TERM
 }
 
+# What is mounted at or below a directory, in the order it can be unmounted:
+# the deepest first, of two on one place the later one first. From
+# /proc/self/mountinfo, which writes a space in a path as \040.
+mounts_at() {
+  awk -v r="${1}" '{
+    p = $5
+    while (match(p, /\\[0-7][0-7][0-7]/)) {
+      o = substr(p, RSTART + 1, 3)
+      p = substr(p, 1, RSTART - 1) sprintf("%c", substr(o, 1, 1) * 64 + substr(o, 2, 1) * 8 + substr(o, 3, 1)) substr(p, RSTART + 4)
+    }
+    if (p == r || index(p, r "/") == 1) print length(p) "\t" NR "\t" p
+  }' /proc/self/mountinfo | sort -k1,1nr -k2,2nr | cut -f3-
+}
+
+# Removes the loader's unpacked root, and never through a mount.
+#
+# Arc Control builds in there with DSM's own /dev and the loader's partitions
+# bound into it. An rm -rf while they were still there went through them: it
+# emptied /dev of the running DSM and the loader's first partition (GRUB and
+# the configuration), after a restart asked for right after a rebuild.
+#
+# So: everything below is unmounted first, without a lazy unmount, which would
+# only hide what is still there. When one stays, nothing is deleted and this
+# fails. While another process still writes to the loader (Arc Control's job
+# until it has cleaned up after itself), it gets a few seconds to finish and
+# nothing of it is taken away.
+remove_ramdisk() {
+  local m n=0
+  [ -d "${RAMDISK_PATH}" ] || return 0
+  [ -L "${RAMDISK_PATH}" ] && { log "ERROR: ${RAMDISK_PATH} is a link - NOT removing it"; return 1; }
+  while [ -n "$(mounts_at "${RAMDISK_PATH}")" ] && [ "$(live_rw_holders)" -gt 0 ]; do
+    if [ "${n}" -ge 12 ]; then
+      log "ERROR: a loader job still works in ${RAMDISK_PATH} - NOT removing it"
+      echo "A loader job is still running. Wait until it has finished."
+      return 1
+    fi
+    sleep 0.25 2>/dev/null || sleep 1
+    n=$((n + 1))
+  done
+  while IFS= read -r m; do
+    [ -n "${m}" ] || continue
+    umount "${m}" 2>/dev/null && continue
+    # One retry: a process that just ended lets go within a second.
+    sleep 1
+    umount "${m}" 2>/dev/null && continue
+    log "ERROR: ${m} is busy - NOT removing ${RAMDISK_PATH}"
+    echo "${m} is still in use."
+    return 1
+  done <<EOF
+$(mounts_at "${RAMDISK_PATH}")
+EOF
+  # Read again: only what is surely no mount any more is deleted.
+  if [ ! -r /proc/self/mountinfo ] || [ -n "$(mounts_at "${RAMDISK_PATH}")" ]; then
+    log "ERROR: something is still mounted under ${RAMDISK_PATH} - NOT removing it"
+    echo "Something is still mounted under ${RAMDISK_PATH}."
+    return 1
+  fi
+  [ -d "${RAMDISK_PATH}" ] || return 0
+  rm -rf --one-file-system "${RAMDISK_PATH}" 2>/dev/null
+  log "Cleaned up ramdisk"
+  return 0
+}
+
 cleanup() {
   log "Running cleanup"
 
@@ -280,17 +343,8 @@ cleanup() {
     fi
   done
 
-  # Same reasoning for the extracted ramdisk. It is a plain directory tree
-  # rather than a mount, so rm -rf is right - but only once nothing is mounted
-  # inside it, or that rm walks into whatever is.
-  if [ -d "${RAMDISK_PATH}" ]; then
-    if mount | grep -q " ${RAMDISK_PATH}"; then
-      log "WARNING: something is mounted under ${RAMDISK_PATH} - NOT removing it"
-    else
-      rm -rf "${RAMDISK_PATH}" 2>/dev/null || true
-      log "Cleaned up ramdisk"
-    fi
-  fi
+  # The extracted ramdisk is a directory tree, not a mount: see remove_ramdisk.
+  remove_ramdisk || true
 
   echo 0 | tee /proc/sys/kernel/syno_install_flag >/dev/null 2>&1 || true
   reset_arcsu
@@ -415,7 +469,10 @@ function mountLoaderDisk() {
     [ -n "${RAMDISK_FILE}" ] && log "Ramdisk image: ${RAMDISK_FILE}" \
       || log "WARN: no loader ramdisk found on /mnt/p3"
     if [ -n "${RAMDISK_FILE}" ] && [ -f "${RAMDISK_FILE}" ] && [ -d "${INITRD_TOOLPATH}" ]; then
-      rm -rf "${RAMDISK_PATH}"
+      if ! remove_ramdisk; then
+        release_lock
+        return 1
+      fi
       mkdir -p "${RAMDISK_PATH}"
 
       PATH=${INITRD_TOOLPATH}/bin:$PATH
@@ -445,7 +502,6 @@ function mountLoaderDisk() {
       
       if [ ! -f "${RAMDISK_PATH}/opt/arc/arc.sh" ]; then
         log "ERROR: Ramdisk extraction failed - arc.sh not found"
-        rm -rf "${RAMDISK_PATH}"
         cleanup
         release_lock
         return 1
@@ -556,16 +612,23 @@ function unmountLoaderDisk() {
   
   if [ -f "${MOUNT_STATE}" ]; then
     log "Unmounting loader disk"
-    
+
+    # The unpacked root first, and nothing else when it cannot go: the
+    # partitions are in use through it.
+    local had_ramdisk=false
+    [ -d "${RAMDISK_PATH}" ] && had_ramdisk=true
+    if ! remove_ramdisk; then
+      release_lock
+      return 1
+    fi
+
     # Clear environment variables
     {
       echo 'export LOADER_DISK=""'
       echo 'export LOADER_DISK_PART1=""'
       echo 'export LOADER_DISK_PART2=""'
       echo 'export LOADER_DISK_PART3=""'
-      if [ -d "${RAMDISK_PATH}" ]; then
-        log "Cleaning up ramdisk"
-        rm -rf "${RAMDISK_PATH}" 2>/dev/null || true
+      if ${had_ramdisk}; then
         echo 'export ARC_PATH=""'
         echo 'export ARC_MODE=""'
       fi
