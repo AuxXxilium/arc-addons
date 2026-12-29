@@ -64,7 +64,8 @@ func main() {
 	}
 	go k.Watch()
 
-	terminal, files := filepath.Join(runDir, "terminal"), filepath.Join(runDir, "files")
+	// ttyd takes a path for a socket only by its ending.
+	terminal, files := filepath.Join(runDir, "terminal.sock"), filepath.Join(runDir, "files.sock")
 	keep(terminal, "/usr/sbin/ttyd", "-i", terminal, "-W", "-b", "/terminal", "-t", "titleFixed="+l.name+" Recovery", "login", "-f", "root")
 	keep(files, "/usr/sbin/dufs", "-A", "-b", files, "--path-prefix", "/files", "/")
 
