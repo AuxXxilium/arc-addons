@@ -3,9 +3,22 @@
 # yq (misc/all/usr/bin). Arc Control ships the same ttyd (src/bin/ttyd), the Arc
 # loader the same yq (buildroot/board/arc/overlayfs/usr/bin).
 #
-#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out alpine:3.24 sh /s/build.sh ttyd
-#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out alpine:3.24 sh /s/build.sh dufs
-#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out golang:1.27.5-alpine sh /s/build.sh yq
+#   A=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+#   G=golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out $A sh /s/build.sh ttyd
+#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out $A sh /s/build.sh dufs
+#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out $G sh /s/build.sh yq
+#
+# Nothing is taken as "latest": images by digest, tarballs by checksum, git
+# sources by their full commit, libraries by the lock file (dufs' own
+# Cargo.lock; yq's go.mod and go.sum here in yq/, which raise golang.org/x/net
+# and x/text over yq's own). Two builds give the same bytes. For ttyd and dufs
+# that holds as long as Alpine 3.24 has the same compilers: it keeps no older packages
+# to name here, so the build prints the versions it used (on 2026-12-30: gcc
+# 15.2.0-r5, binutils 2.45.1-r1, musl 1.2.6-r5, rust 1.96.1-r0). SHA-256 then:
+#   ttyd f96436d757e026c91f788f08cbdb7370549ed9838201e1ec27ea1ffc5229f2d3
+#   dufs a6999903856fe66b2306db3a8604ec8cf45995051c3b4a342d6af0f639ced6f2
+#   yq   2a892b9d6179c891fc36080ff17cdfdd81b57e4e6f8133e9c0b103b2ef1ee71b
 #
 # ttyd and dufs only ever listen on a unix socket behind a server of ours (arc-recovery,
 # DSM's nginx) that signs people in and speaks HTTP/1.1 to them. So ttyd is
@@ -43,8 +56,8 @@ cm() { # folder, options
 
 build_ttyd() {
 	apk add -q build-base cmake linux-headers xz perl
-	get "https://www.zlib.net/fossils/zlib-$ZLIB.tar.xz" z.txz "$ZLIB_SUM" z 2>/dev/null \
-		|| { rm -rf z; get "https://github.com/madler/zlib/releases/download/v$ZLIB/zlib-$ZLIB.tar.xz" z.txz "$ZLIB_SUM" z; }
+	apk list -I 2>/dev/null | grep -E '^(gcc|binutils|musl-dev|cmake)-[0-9]'
+	get "https://github.com/madler/zlib/releases/download/v$ZLIB/zlib-$ZLIB.tar.xz" z.txz "$ZLIB_SUM" z
 	get "https://s3.amazonaws.com/json-c_releases/releases/json-c-$JSONC.tar.gz" j.tgz "$JSONC_SUM" j
 	get "https://dist.libuv.org/dist/v$UV/libuv-v$UV-dist.tar.gz" u.tgz "$UV_SUM" u
 	get "https://github.com/warmcat/libwebsockets/archive/v$LWS.tar.gz" l.tgz "$LWS_SUM" l
@@ -70,6 +83,7 @@ build_ttyd() {
 
 build_dufs() {
 	apk add -q build-base cargo rust git
+	apk list -I 2>/dev/null | grep -E '^(gcc|binutils|musl-dev|rust|cargo)-[0-9]'
 	git clone -q --depth 1 -b "$DUFS" https://github.com/sigoden/dufs d
 	[ "$(git -C d rev-parse HEAD)" = "$DUFS_COMMIT" ] || { echo "dufs $DUFS is not $DUFS_COMMIT"; exit 1; }
 	cd d
@@ -88,10 +102,9 @@ build_yq() {
 	git clone -q --depth 1 -b "$YQ" https://github.com/mikefarah/yq y
 	[ "$(git -C y rev-parse HEAD)" = "$YQ_COMMIT" ] || { echo "yq $YQ is not $YQ_COMMIT"; exit 1; }
 	cd y
-	go get golang.org/x/net@latest golang.org/x/text@latest
-	go mod tidy
+	cp /s/yq/go.mod /s/yq/go.sum .
 	# YAML, JSON, XML and the like stay; Lua, HCL, TOML and INI are a fifth of it.
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local go build -mod=readonly -trimpath -ldflags="-s -w" \
 		-tags "yq_nolua yq_nohcl yq_notoml yq_noini" -o /out/yq .
 	/out/yq --version; ls -l /out/yq
 }
