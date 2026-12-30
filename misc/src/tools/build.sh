@@ -1,11 +1,13 @@
 #!/bin/sh
-# Builds ttyd and dufs, static, for the recovery system (misc/all/usr/sbin).
-# Arc Control ships the same ttyd (src/bin/ttyd).
+# Builds ttyd and dufs, static, for the recovery system (misc/all/usr/sbin), and
+# yq (misc/all/usr/bin). Arc Control ships the same ttyd (src/bin/ttyd), the Arc
+# loader the same yq (buildroot/board/arc/overlayfs/usr/bin).
 #
 #   docker run --rm -v "$PWD":/s:ro -v <folder>:/out alpine:3.24 sh /s/build.sh ttyd
 #   docker run --rm -v "$PWD":/s:ro -v <folder>:/out alpine:3.24 sh /s/build.sh dufs
+#   docker run --rm -v "$PWD":/s:ro -v <folder>:/out golang:1.27.5-alpine sh /s/build.sh yq
 #
-# Both only ever listen on a unix socket behind a server of ours (arc-recovery,
+# ttyd and dufs only ever listen on a unix socket behind a server of ours (arc-recovery,
 # DSM's nginx) that signs people in and speaks HTTP/1.1 to them. So ttyd is
 # built without TLS, HTTP/2, compression and the client half of libwebsockets,
 # and dufs without TLS: what is not in the file cannot be attacked.
@@ -20,6 +22,7 @@ UV=1.53.0;   UV_SUM=21425fa398be98b51181a1885df31428092d5435c4373a396351e427322e
 JSONC=0.19;  JSONC_SUM=37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de
 ZLIB=1.4;    ZLIB_SUM=4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
 DUFS=v0.49.0; DUFS_COMMIT=6af96977e1e920c98f1dcc401b3279bbab3119e9
+YQ=v4.55.1; YQ_COMMIT=c445872bc57a912fb752f753abb620fd249f8f09
 J=${JOBS:-8}
 W=/tmp/build; P=$W/root; mkdir -p "$W" "$P"; cd "$W"
 
@@ -78,5 +81,18 @@ build_dufs() {
 		cargo build -q --release --locked --no-default-features -j"$J" --target "$host"
 	install -m 755 "target/$host/release/dufs" /out/dufs
 	/out/dufs --version; ls -l /out/dufs
+}
+
+build_yq() {
+	apk add -q git
+	git clone -q --depth 1 -b "$YQ" https://github.com/mikefarah/yq y
+	[ "$(git -C y rev-parse HEAD)" = "$YQ_COMMIT" ] || { echo "yq $YQ is not $YQ_COMMIT"; exit 1; }
+	cd y
+	go get golang.org/x/net@latest golang.org/x/text@latest
+	go mod tidy
+	# YAML, JSON, XML and the like stay; Lua, HCL, TOML and INI are a fifth of it.
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+		-tags "yq_nolua yq_nohcl yq_notoml yq_noini" -o /out/yq .
+	/out/yq --version; ls -l /out/yq
 }
 "build_$1"

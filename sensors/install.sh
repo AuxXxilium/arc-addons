@@ -19,6 +19,8 @@ if [ "${1}" = "late" ]; then
     exit 1
   fi
   tar -zxf "${SENSORSPKG}" -C /tmpRoot/usr/
+  # fan2go is the same file for every build, so it is there once
+  gzip -dc /addons/fan2go.gz >/tmpRoot/usr/sbin/fan2go && chmod 755 /tmpRoot/usr/sbin/fan2go || echo "ERROR: fan2go was not installed"
 
   # Remove old fancontrol addon remnants
   rm -f "/tmpRoot/usr/sbin/fancontrol" 2>/dev/null || true
