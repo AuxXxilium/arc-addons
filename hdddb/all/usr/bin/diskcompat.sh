@@ -16,9 +16,51 @@
 # This patches both layers, then refreshes the runtime state so the change
 # applies without a reboot. Part of the hdddb addon: hdddb.service runs it
 # after hdddb.sh, whether that succeeded or not.
+#
+# DSM checks a drive once, when it takes it up. One that comes later than that
+# run is not in the db yet and stays unverified until the next boot, with every
+# pool on it at risk. So hdddb-disks.path watches ${RUNTIME_ROOT}, where DSM
+# makes a directory for each drive it takes up, and starts this with --new.
 
 GKV=$([ -x "/usr/syno/bin/synogetkeyvalue" ] && echo "/usr/syno/bin/synogetkeyvalue" || echo "/bin/get_key_value")
 SKV=$([ -x "/usr/syno/bin/synosetkeyvalue" ] && echo "/usr/syno/bin/synosetkeyvalue" || echo "/bin/set_key_value")
+
+RUNTIME_ROOT="/run/synostorage/disks"
+LATER=""
+LOCK_RUNTIME="${DISKCOMPAT_LOCK:-0}"
+
+_log() {
+  echo "diskcompat: ${*}"
+}
+
+# What DSM made of each drive, one line per drive. A pulled drive keeps its
+# directory, but not its device.
+verdicts() {
+  for D in "${RUNTIME_ROOT}"/*; do
+    [ -d "${D}" ] && [ -e "/dev/${D##*/}" ] && echo "${D##*/} $(cat "${D}/compatibility" 2>/dev/null) $(cat "${D}/adv_status" 2>/dev/null)"
+  done
+}
+
+# True when a drive is there that DSM does not call supported. Asked once the
+# verdicts stand still: patching a drive DSM is still checking would be undone.
+# Only /run is read, so this wakes no disk.
+later_drives() {
+  LAST=""
+  for _ in $(seq 1 15); do
+    NOW="$(verdicts)"
+    [ "${NOW}" = "${LAST}" ] && ! echo "${NOW}" | grep -q '^[^ ]*  ' && break
+    LAST="${NOW}"
+    sleep 2
+  done
+  LATER="$(echo "${NOW}" | awk 'NF && $2 != "support" { printf "%s%s (%s)", s, $1, $2; s = ", " }')"
+  [ -n "${LATER}" ]
+}
+
+# Nothing to do, nothing written: the path unit also fires when a drive is
+# pulled, and once at every boot.
+if [ "${1}" = "--new" ]; then
+  later_drives || exit 0
+fi
 
 # Into hdddb.sh's log as well, which keeps it for the same reason: hdddb.service
 # runs this right after it, within the same start timeout.
@@ -26,13 +68,6 @@ if [ ! -t 1 ]; then
   exec > >(while IFS= read -r line; do printf '%(%T)T %s\n' -1 "${line}"; done | tee -a /var/log/hdddb.log) 2>&1
   echo "--- $(basename -- "${0}") ${*} (pid $$, up $(cut -d' ' -f1 /proc/uptime)s)"
 fi
-
-RUNTIME_ROOT="/run/synostorage/disks"
-LOCK_RUNTIME="${DISKCOMPAT_LOCK:-0}"
-
-_log() {
-  echo "diskcompat: ${*}"
-}
 
 disk_size_gb() {
   # synostorage names an NVMe drive by its controller (nvme0), the block
@@ -173,7 +208,9 @@ _write() {
 
 refresh_runtime() {
   DISKS="${1}"
-  SUPPORT_ACTION='{"allow_auto_repair":true,"allow_binding":true,"allow_detected_scan":true,"allow_ma_create":true,"cache_rescue_selectable":"yes","cache_selectable":"yes","cache_status":"healthy","disk_status":"support","hide_alloc_status":false,"hide_fw_version":false,"hide_is4Kn":false,"hide_remain_life":false,"hide_sb_days_left":false,"hide_serial":false,"hide_temperature":false,"hide_unc":false,"legacy_cache_rescue_selectable":"yes","legacy_cache_selectable":"yes","legacy_cache_status":"healthy","notification":false,"notify_health_status":true,"notify_lifetime":true,"notify_unc":true,"pool_rescue_selectable":"yes","pool_selectable":"yes","pool_status":"healthy","send_health_report":true,"show_lifetime_chart":true}'
+  # DSM 7.2 reads alert, pool_compatibility and ui_compatibility: without them it
+  # lists the drive as not_in_support, whatever the other files say.
+  SUPPORT_ACTION='{"alert":false,"allow_auto_repair":true,"allow_binding":true,"allow_detected_scan":true,"allow_ma_create":true,"cache_rescue_selectable":"yes","cache_selectable":"yes","cache_status":"healthy","disk_status":"support","hide_alloc_status":false,"hide_fw_version":false,"hide_is4Kn":false,"hide_remain_life":false,"hide_sb_days_left":false,"hide_serial":false,"hide_temperature":false,"hide_unc":false,"legacy_cache_rescue_selectable":"yes","legacy_cache_selectable":"yes","legacy_cache_status":"healthy","notification":false,"notify_health_status":true,"notify_lifetime":true,"notify_unc":true,"pool_compatibility":"support","pool_rescue_selectable":"yes","pool_selectable":"yes","pool_status":"healthy","selectable":true,"send_health_report":true,"show_lifetime_chart":true,"ui_compatibility":"support"}'
   COUNT=0
   while IFS="$(printf '\t')" read -r DEV MODEL FIRM SIZE; do
     DISK_DIR="${RUNTIME_ROOT}/${DEV}"
@@ -228,24 +265,38 @@ fi
 # Control can choose, and this runs after it.
 for F in "/etc/synoinfo.conf" "/etc.defaults/synoinfo.conf"; do "${SKV}" "${F}" "forbid_unsupport_extdev" "no"; done
 
-wait_for_runtime
+patch_all() {
+  [ -z "${LATER}" ] || _log "not supported yet: ${LATER}"
+  DISKS="$(mktemp /tmp/diskcompat.XXXXXX)" || return 1
+  collect_disks "${DISKS}"
+  [ -s "${DISKS}" ] || {
+    _log "no disks found"
+    rm -f "${DISKS}"
+    return 1
+  }
 
-DISKS="$(mktemp /tmp/diskcompat.XXXXXX)" || exit 0
-collect_disks "${DISKS}"
-[ -s "${DISKS}" ] || {
-  _log "no disks found"
+  for DB in /var/lib/disk-compatibility/*_v*.db; do
+    [ -f "${DB}" ] || continue
+    patch_database "${DB}" "${DISKS}"
+  done
+
+  patch_storage_settings
+  refresh_runtime "${DISKS}"
+  # After the drives: DSM rates a pool by them.
+  clear_pool_compatibility
   rm -f "${DISKS}"
-  exit 0
 }
 
-for DB in /var/lib/disk-compatibility/*_v*.db; do
-  [ -f "${DB}" ] || continue
-  patch_database "${DB}" "${DISKS}"
-done
+wait_for_runtime
+patch_all || exit 0
 
-patch_storage_settings
-clear_pool_compatibility
-refresh_runtime "${DISKS}"
-rm -f "${DISKS}"
+# The path unit does not watch while this runs, so drives that came meanwhile
+# are looked for here.
+if [ "${1}" = "--new" ]; then
+  for _ in $(seq 1 5); do
+    later_drives || break
+    patch_all || break
+  done
+fi
 
 exit 0

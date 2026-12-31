@@ -56,13 +56,44 @@ TimeoutStartSec=180
 WantedBy=multi-user.target
 EOF
 
+  # A drive that DSM takes up later, plugged in or slow at boot: see
+  # diskcompat.sh. Units of their own, as Arc Control edits hdddb.service.
+  # After hdddb.service: at boot the drives fire this too, and it then runs
+  # once the databases are patched.
+  cat <<EOF >"/tmpRoot/usr/lib/systemd/system/hdddb-disks.path"
+[Unit]
+Description=Watch for drives added later (hdddb)
+
+[Path]
+PathChanged=/run/synostorage/disks
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat <<EOF >"/tmpRoot/usr/lib/systemd/system/hdddb-disks.service"
+[Unit]
+Description=Drive databases for drives added later (hdddb)
+After=hdddb.service
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/diskcompat.sh --new
+TimeoutStartSec=300
+StartLimitInterval=0
+EOF
+
+  ln -vsf /usr/lib/systemd/system/hdddb-disks.path /tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb-disks.path
   ln -vsf /usr/lib/systemd/system/hdddb.service /tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb.service
 elif [ "${1}" = "uninstall" ]; then
   echo "Uninstalling addon hdddb - ${1}"
 
   # Remove systemd files
   rm -f "/tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb.service" \
-        "/tmpRoot/usr/lib/systemd/system/hdddb.service"
+        "/tmpRoot/usr/lib/systemd/system/hdddb.service" \
+        "/tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb-disks.path" \
+        "/tmpRoot/usr/lib/systemd/system/hdddb-disks.path" \
+        "/tmpRoot/usr/lib/systemd/system/hdddb-disks.service"
 
   # Create revert script if not present
   [ ! -f "/tmpRoot/usr/arc/revert.sh" ] && {
