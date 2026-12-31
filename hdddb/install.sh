@@ -59,7 +59,11 @@ EOF
   # A drive that DSM takes up later, plugged in or slow at boot: see
   # diskcompat.sh. Units of their own, as Arc Control edits hdddb.service.
   # After hdddb.service: at boot the drives fire this too, and it then runs
-  # once the databases are patched.
+  # once the databases are patched. And after DSM's own check of all drives at
+  # the end of the boot, which starts it as well (the .wants below): DSM reads
+  # the databases once more there, and what hdddb.service missed - a drive that
+  # came up after it, or all of them when it ran into its timeout - would stay
+  # unverified, at every boot again.
   cat <<EOF >"/tmpRoot/usr/lib/systemd/system/hdddb-disks.path"
 [Unit]
 Description=Watch for drives added later (hdddb)
@@ -74,7 +78,7 @@ EOF
   cat <<EOF >"/tmpRoot/usr/lib/systemd/system/hdddb-disks.service"
 [Unit]
 Description=Drive databases for drives added later (hdddb)
-After=hdddb.service
+After=hdddb.service syno-check-disk-compatibility.service
 
 [Service]
 Type=oneshot
@@ -83,6 +87,8 @@ TimeoutStartSec=300
 StartLimitInterval=0
 EOF
 
+  mkdir -p "/tmpRoot/usr/lib/systemd/system/syno-check-disk-compatibility.service.wants"
+  ln -vsf /usr/lib/systemd/system/hdddb-disks.service /tmpRoot/usr/lib/systemd/system/syno-check-disk-compatibility.service.wants/hdddb-disks.service
   ln -vsf /usr/lib/systemd/system/hdddb-disks.path /tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb-disks.path
   ln -vsf /usr/lib/systemd/system/hdddb.service /tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb.service
 elif [ "${1}" = "uninstall" ]; then
@@ -92,8 +98,10 @@ elif [ "${1}" = "uninstall" ]; then
   rm -f "/tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb.service" \
         "/tmpRoot/usr/lib/systemd/system/hdddb.service" \
         "/tmpRoot/usr/lib/systemd/system/multi-user.target.wants/hdddb-disks.path" \
+        "/tmpRoot/usr/lib/systemd/system/syno-check-disk-compatibility.service.wants/hdddb-disks.service" \
         "/tmpRoot/usr/lib/systemd/system/hdddb-disks.path" \
         "/tmpRoot/usr/lib/systemd/system/hdddb-disks.service"
+  rmdir "/tmpRoot/usr/lib/systemd/system/syno-check-disk-compatibility.service.wants" 2>/dev/null
 
   # Create revert script if not present
   [ ! -f "/tmpRoot/usr/arc/revert.sh" ] && {

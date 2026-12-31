@@ -20,13 +20,17 @@
 # DSM checks a drive once, when it takes it up. One that comes later than that
 # run is not in the db yet and stays unverified until the next boot, with every
 # pool on it at risk. So hdddb-disks.path watches ${RUNTIME_ROOT}, where DSM
-# makes a directory for each drive it takes up, and starts this with --new.
+# makes a directory for each drive it takes up, and starts this with --new. So
+# does DSM's own check at the end of every boot, which has the last word: it
+# comes after hdddb.service, whether that got to every drive or not.
 
 GKV=$([ -x "/usr/syno/bin/synogetkeyvalue" ] && echo "/usr/syno/bin/synogetkeyvalue" || echo "/bin/get_key_value")
 SKV=$([ -x "/usr/syno/bin/synosetkeyvalue" ] && echo "/usr/syno/bin/synosetkeyvalue" || echo "/bin/set_key_value")
 
 RUNTIME_ROOT="/run/synostorage/disks"
 LATER=""
+POOL_FILES="/run/space/pool_compatibility /run/space/pool_compatibility_legacy /var/lib/space/pool_compatibility /var/lib/space/pool_compatibility_legacy"
+POOL_BAD="(^|=)(acceptable|note|at_risk|at_risk_high|not_support|unsupported|critical)[[:space:]]*$"
 LOCK_RUNTIME="${DISKCOMPAT_LOCK:-0}"
 
 _log() {
@@ -34,30 +38,43 @@ _log() {
 }
 
 # What DSM made of each drive, one line per drive. A pulled drive keeps its
-# directory, but not its device.
+# directory, but not its device. Storage Manager shows compatibility_action's
+# verdict (disk_status, on DSM 7.2 ui_compatibility) before compatibility's, and
+# any sys_not_support, so "support" is only what all of them say.
 verdicts() {
   for D in "${RUNTIME_ROOT}"/*; do
-    [ -d "${D}" ] && [ -e "/dev/${D##*/}" ] && echo "${D##*/} $(cat "${D}/compatibility" 2>/dev/null) $(cat "${D}/adv_status" 2>/dev/null)"
+    [ -d "${D}" ] && [ -e "/dev/${D##*/}" ] || continue
+    V="$(cat "${D}/compatibility" 2>/dev/null)"
+    if [ "${V}" = "support" ]; then
+      A="$(jq -r '[.disk_status, .ui_compatibility] | map(select(. != null and . != "support")) | .[0] // ""' "${D}/compatibility_action" 2>/dev/null)"
+      [ -z "${A}" ] || V="${A}"
+      [ ! -e "${D}/sys_not_support" ] || V="sys_not_support"
+    fi
+    echo "${D##*/} ${V} $(cat "${D}/adv_status" 2>/dev/null)"
   done
 }
 
-# True when a drive is there that DSM does not call supported. Asked once the
+# True when a drive is there that DSM does not call supported, or a pool rated by
+# one: the pool keeps its rating when the drive has a better one. Asked once the
 # verdicts stand still: patching a drive DSM is still checking would be undone.
-# Only /run is read, so this wakes no disk.
+# Only /run is read, so this wakes no disk. Not while DSM's own check runs: it
+# writes every verdict again.
 later_drives() {
   LAST=""
-  for _ in $(seq 1 15); do
+  for _ in $(seq 1 30); do
     NOW="$(verdicts)"
-    [ "${NOW}" = "${LAST}" ] && ! echo "${NOW}" | grep -q '^[^ ]*  ' && break
+    [ "${NOW}" = "${LAST}" ] && ! echo "${NOW}" | grep -q '^[^ ]*  ' &&
+      [ "$(systemctl is-active syno-check-disk-compatibility.service 2>/dev/null)" != "activating" ] && break
     LAST="${NOW}"
     sleep 2
   done
   LATER="$(echo "${NOW}" | awk 'NF && $2 != "support" { printf "%s%s (%s)", s, $1, $2; s = ", " }')"
+  if grep -qsE "${POOL_BAD}" ${POOL_FILES}; then LATER="${LATER:+${LATER}, }a pool"; fi
   [ -n "${LATER}" ]
 }
 
 # Nothing to do, nothing written: the path unit also fires when a drive is
-# pulled, and once at every boot.
+# pulled, and this runs at every boot.
 if [ "${1}" = "--new" ]; then
   later_drives || exit 0
 fi
@@ -180,17 +197,9 @@ patch_storage_settings() {
 }
 
 clear_pool_compatibility() {
-  for FILE in /run/space/pool_compatibility /run/space/pool_compatibility_legacy /var/lib/space/pool_compatibility /var/lib/space/pool_compatibility_legacy; do
-    [ -f "${FILE}" ] || continue
-    TMP="${FILE}.tmp.$$"
-    awk -F= '
-      {
-        value = (NF > 1 ? $2 : $0)
-        gsub(/^[ \t]+|[ \t]+$/, "", value)
-        if (value == "at_risk" || value == "at_risk_high" || value == "not_support" || value == "unsupported" || value == "critical") next
-        print
-      }
-    ' "${FILE}" >"${TMP}" && mv -f "${TMP}" "${FILE}"
+  for FILE in ${POOL_FILES}; do
+    grep -qsE "${POOL_BAD}" "${FILE}" || continue
+    sed -i -E "/${POOL_BAD}/d" "${FILE}"
   done
 }
 
@@ -290,9 +299,12 @@ patch_all() {
 wait_for_runtime
 patch_all || exit 0
 
-# The path unit does not watch while this runs, so drives that came meanwhile
-# are looked for here.
+# DSM's check once more, now with the databases patched, as hdddb.sh ends with
+# it at boot: without it a drive's firmware stays "upgrade_database". Then a look
+# at what it made of the drives, and at those that came meanwhile, as the path
+# unit does not watch while this runs.
 if [ "${1}" = "--new" ]; then
+  timeout 120 /usr/syno/sbin/synostgdisk --check-all-disks-compatibility >/dev/null 2>&1
   for _ in $(seq 1 5); do
     later_drives || break
     patch_all || break
