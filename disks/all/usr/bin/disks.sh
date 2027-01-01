@@ -651,21 +651,20 @@ getUsbPorts() {
     [ ! -e "${F}" ] && continue
     RCHILDS=0
     RBUS=0
-    HAVE_CHILD=0
     [ ! "$(cat "${F}/bDeviceClass" 2>/dev/null)" = "09" ] && continue
     [ "$(cat "${F}/speed" 2>/dev/null)" -lt 480 ] && continue
-    RCHILDS=$(cat ${F}/maxchild 2>/dev/null)
+    RCHILDS=$(cat "${F}/maxchild" 2>/dev/null)
     RBUS=$(cat "${F}/busnum" 2>/dev/null)
     for C in $(seq 1 ${RCHILDS:-0}); do
-      if [ -d "${F}/${RBUS:-0}-${C}" ]; then
-        [ ! "$(cat "${F}/${RBUS:-0}-${C}/bDeviceClass" 2>/dev/null)" = "09" ] && continue
-        [ "$(cat "${F}/${RBUS:-0}-${C}/speed" 2>/dev/null)" -lt 480 ] && continue
-        HAVE_CHILD=1
+      if [ -d "${F}/${RBUS:-0}-${C}" ] && \
+         [ "$(cat "${F}/${RBUS:-0}-${C}/bDeviceClass" 2>/dev/null)" = "09" ] && \
+         [ "$(cat "${F}/${RBUS:-0}-${C}/speed" 2>/dev/null)" -ge 480 ]; then
         CHILDS=$(cat "${F}/${RBUS:-0}-${C}/maxchild" 2>/dev/null)
         for N in $(seq 1 ${CHILDS:-0}); do printf "${RBUS:-0}-${C}.${N} "; done
+      else
+        printf "${RBUS:-0}-${C} "
       fi
     done
-    [ ${HAVE_CHILD} -eq 0 ] && for N in $(seq 1 ${RCHILDS:-0}); do printf "${RBUS:-0}-${N} "; done
   done
   echo
 }
