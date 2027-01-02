@@ -133,11 +133,9 @@ NOFAN_FLAG="${PWM_STATE_DIR}/nofan.new"
 #    the driver's ignore_resource_conflict=1): they keep fan control. eudev loads it87
 #    with ignore_resource_conflict=1 itself when the conflict kept it from binding; that
 #    is no user choice, and it87 shows it in sysfs, which does not depend on dmesg.
-# 3. A board where taking the fans over is known to switch the computer off, and neither
-#    sign above says so: Gigabyte with an IT8620E. Reported for the H81M-DS2 (2026-12) and
-#    the H97N-WIFI (2027-01, at once after the start, in a fresh DSM too). Sign 1 showed it
-#    only with the older it87, which asked every Gigabyte board for its IDs. As with sign 2,
-#    an override set on purpose (acpi_override_set) keeps fan control.
+# 3. The IT8620E, on every board (the owner, 2027-01-02): taking its fans over has switched
+#    computers off (H81M-DS2 2026-12, H97N-WIFI 2027-01, at once after the start, in a
+#    fresh DSM too), and neither sign above says so. No override.
 GIGABYTE_ID_DIR="/sys/class/gigabyte/id"
 GIGABYTE_GUARD_DRIVER="it87"
 GIGABYTE_FAILED=""
@@ -653,14 +651,9 @@ acpi_conflict_ignored() {
   return 1
 }
 
-# Signal 3. True for an IT8620E on a Gigabyte board.
-DMI_DIR="/sys/class/dmi/id"
-gigabyte_it8620() {
-  [ "$(cat "/sys/class/hwmon/hwmon${1}/name" 2>/dev/null)" = "it8620" ] || return 1
-  case "$(cat "${DMI_DIR}/board_vendor" 2>/dev/null)" in
-    Gigabyte* | GIGABYTE*) return 0 ;;
-  esac
-  return 1
+# Signal 3. True for a chip whose fans are never taken over.
+chip_hands_off() {
+  [ "$(cat "/sys/class/hwmon/hwmon${1}/name" 2>/dev/null)" = "it8620" ]
 }
 
 # True if the fans of hwmon<idx> stay with the board firmware: its driver reported that
@@ -672,8 +665,8 @@ hwmon_left_to_firmware() {
   [ -n "${drv}" ] || return 1
   if [ "${drv}" = "${GIGABYTE_GUARD_DRIVER}" ] && gigabyte_ids_failed; then
     why="it87 could not read the Gigabyte board IDs (SMI call failed)"
-  elif gigabyte_it8620 "${idx}" && ! acpi_override_set "${drv}"; then
-    why="Gigabyte boards with an IT8620E switch off when their fans are taken over"
+  elif chip_hands_off "${idx}"; then
+    why="with an IT8620E the computer can switch off when its fans are taken over"
   elif acpi_conflict_ignored "${drv}"; then
     why="${drv}'s I/O ports are an ACPI region the firmware uses too (ACPI resource conflict, ignored)"
   else
