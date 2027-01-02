@@ -646,28 +646,34 @@ checkSynoboot() {
   fi
 }
 
+# Every USB port of this machine as model.dts names it ("1-3", behind a hub
+# "1-7.2"), for the usb_slot entries: DSM takes a device only on a port that
+# stands there. A hub on a port stands for its own ports and says nothing about
+# the ports beside it: one on the board used to hide all others of its bus. A
+# hub on a hub counts as one port.
 getUsbPorts() {
   for F in $(LC_ALL=C printf '%s\n' /sys/bus/usb/devices/usb* | sort -V); do
-    [ ! -e "${F}" ] && continue
-    RCHILDS=0
-    RBUS=0
-    HAVE_CHILD=0
-    [ ! "$(cat "${F}/bDeviceClass" 2>/dev/null)" = "09" ] && continue
-    [ "$(cat "${F}/speed" 2>/dev/null)" -lt 480 ] && continue
-    RCHILDS=$(cat ${F}/maxchild 2>/dev/null)
-    RBUS=$(cat "${F}/busnum" 2>/dev/null)
-    for C in $(seq 1 ${RCHILDS:-0}); do
-      if [ -d "${F}/${RBUS:-0}-${C}" ]; then
-        [ ! "$(cat "${F}/${RBUS:-0}-${C}/bDeviceClass" 2>/dev/null)" = "09" ] && continue
-        [ "$(cat "${F}/${RBUS:-0}-${C}/speed" 2>/dev/null)" -lt 480 ] && continue
-        HAVE_CHILD=1
-        CHILDS=$(cat "${F}/${RBUS:-0}-${C}/maxchild" 2>/dev/null)
-        for N in $(seq 1 ${CHILDS:-0}); do printf "${RBUS:-0}-${C}.${N} "; done
+    _usb_hub "${F}" || continue
+    BUS="$(cat "${F}/busnum" 2>/dev/null)"
+    for P in $(_usb_ports "${F}"); do
+      if _usb_hub "${F}/${BUS}-${P}"; then
+        for N in $(_usb_ports "${F}/${BUS}-${P}"); do printf '%s ' "${BUS}-${P}.${N}"; done
+      else
+        printf '%s ' "${BUS}-${P}"
       fi
     done
-    [ ${HAVE_CHILD} -eq 0 ] && for N in $(seq 1 ${RCHILDS:-0}); do printf "${RBUS:-0}-${N} "; done
   done
   echo
+}
+
+# A hub of USB 2 or faster; a USB 3 hub is one on each of its two buses.
+_usb_hub() {
+  [ "$(cat "${1}/bDeviceClass" 2>/dev/null)" = "09" ] && [ "$(cat "${1}/speed" 2>/dev/null)" -ge 480 ] 2>/dev/null
+}
+
+# The numbers of a hub's ports.
+_usb_ports() {
+  seq 1 "$(cat "${1}/maxchild" 2>/dev/null || echo 0)"
 }
 
 # Queue one internal_slot for a SATA/HBA disk: $1 pcie_root, $2 driver,
